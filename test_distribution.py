@@ -26,7 +26,8 @@ def powershell(script, **variables):
 
 class Distribution(unittest.TestCase):
     def setUp(self):
-        tmp = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="trio 测试 ")))
+        # Windows 的 TEMP 可能是 8.3 短路径，先统一到与 ZIP 条目相同的真实路径。
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="trio 测试 "))).resolve()
         self.source = tmp / "src"
         self.source.mkdir()
         (self.source / "可选").mkdir()
@@ -62,7 +63,7 @@ class Distribution(unittest.TestCase):
         self.install = tmp / release.TITLE
         with ZipFile(self.bundle) as package:
             for key in package.namelist():
-                self.assertTrue((tmp / key).resolve().is_relative_to(self.install))
+                self.assertTrue((tmp / key).resolve().is_relative_to(self.install), key)
             package.extractall(tmp)
         self.game = tmp / "game"
         self.game.mkdir()
