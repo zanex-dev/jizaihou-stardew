@@ -4,7 +4,9 @@
 
 Play Stardew Valley on one Windows PC with one to three AI farmhands. You host the farm as P1. Give each farmhand a plot, ask someone to finish watering, or send the team to check different crab pots. This companion plugin is maintained separately from [Jizaihou](https://github.com/zanex-dev/jizaihou).
 
-**Download `星露谷协作-0.5.0-Windows.zip` from the [v0.5.0 release](https://github.com/zanex-dev/jizaihou-stardew/releases/tag/v0.5.0).** That's the only ZIP you need. Use `SHA256.txt` to verify it. GitHub's `Source code` archives omit the compiled mods.
+**[Download the Windows ZIP](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.5.0/jizaihou-stardew-0.5.0-Windows.zip)** · [SHA256.txt](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.5.0/SHA256.txt) · [v0.5.0 release](https://github.com/zanex-dev/jizaihou-stardew/releases/tag/v0.5.0)
+
+The asset labeled `星露谷协作-0.5.0-Windows.zip` downloads as `jizaihou-stardew-0.5.0-Windows.zip`. That's the only ZIP you need. GitHub's `Source code` archives omit the compiled mods.
 
 Try the new [Festivals and Games tabs](PLAYER_GUIDE.md#festivals-and-minigames). Invite a player to dance, share a Grange Display, fish through the ice, play arcade games or aim a dart. The game handles scoring and rewards. Qi Coin and Star Token bets are disabled by default.
 
@@ -103,7 +105,7 @@ pwsh -NoProfile -File .\HostView\build.ps1 -Game $game
 python -B -X utf8 package_release.py
 ```
 
-For the default Steam location, the first build command can be shortened to `pwsh -NoProfile -File .\StardewBridge\build.ps1`. The packaging script writes `星露谷协作-0.5.0-Windows.zip` and `SHA256.txt` to `dist\0.5.0`. Extract that ZIP and run `install.ps1` from the extracted folder so the installer can find the nested mod archive.
+For the default Steam location, the first build command can be shortened to `pwsh -NoProfile -File .\StardewBridge\build.ps1`. The packaging script writes `jizaihou-stardew-0.5.0-Windows.zip` and `SHA256.txt` to `dist\0.5.0`. Extract that ZIP and run `install.ps1` from the extracted folder so the installer can find the nested mod archive.
 
 <!-- license-std:start block="readme-license-en" -->
 ## License

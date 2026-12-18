@@ -4,7 +4,9 @@
 
 星露谷协作（`jizaihou-stardew`）是自在法的配套插件，独立维护。在一台 Windows 电脑上，你可以当《星露谷物语》的房主（P1），和 1～3 名 AI 农场工一起玩。你能点名让队友收蟹笼，也能给他们划好田地，安排他们接力浇水、收菜。
 
-**玩家只需从 [v0.5.0 发布页](https://github.com/zanex-dev/jizaihou-stardew/releases/tag/v0.5.0)下载 `星露谷协作-0.5.0-Windows.zip`。** `SHA256.txt` 供校验，`Source code` 里没有编译好的模组。
+**[下载 Windows 整包](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.5.0/jizaihou-stardew-0.5.0-Windows.zip)** · [校验文件](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.5.0/SHA256.txt) · [v0.5.0 发布页](https://github.com/zanex-dev/jizaihou-stardew/releases/tag/v0.5.0)
+
+发布页显示的 `星露谷协作-0.5.0-Windows.zip` 下载后文件名为 `jizaihou-stardew-0.5.0-Windows.zip`。玩家只需这个整包，GitHub 自动生成的源码包中没有编译好的模组。
 
 派单台新增[节庆和游戏](星露谷求助.md#节庆和小游戏)两页。可以邀请队友共舞、合用展台、参加冰钓，也能玩街机、投飞镖、抓娃娃。得分和奖励由游戏结算。齐币与星星币默认都不能通过派单台下注。
 
@@ -101,7 +103,7 @@ python -B -X utf8 package_release.py
 
 使用默认 Steam 路径时，第一条编译命令可以简写为 `pwsh -NoProfile -File .\StardewBridge\build.ps1`。
 
-打包脚本默认在 `dist\0.5.0` 生成 `星露谷协作-0.5.0-Windows.zip` 和 `SHA256.txt`。试装时先解压这个 ZIP，再从解压目录运行 `install.ps1`。安装脚本要用的模组压缩包在整包内部。
+打包脚本默认在 `dist\0.5.0` 生成 `jizaihou-stardew-0.5.0-Windows.zip` 和 `SHA256.txt`。试装时先解压这个 ZIP，再从解压目录运行 `install.ps1`。安装脚本要用的模组压缩包在整包内部。
 
 <!-- license-std:start block="readme-license-zh" -->
 ## 许可证

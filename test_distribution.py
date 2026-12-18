@@ -56,6 +56,7 @@ class Distribution(unittest.TestCase):
               contextlib.redirect_stdout(io.StringIO())):
             release.build(tmp / "out")
         self.bundle = tmp / "out" / release.DOWNLOAD
+        self.assertEqual(self.bundle.name, "jizaihou-stardew-0.5.0-Windows.zip")
         checksum = (self.bundle.parent / "SHA256.txt").read_text(encoding="utf8")
         self.assertEqual(checksum, sha256(self.bundle.read_bytes()).hexdigest() + "  " + self.bundle.name + "\n")
         self.install = tmp / release.TITLE

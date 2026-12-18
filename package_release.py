@@ -18,7 +18,8 @@ HOST_ADDON = f"可选/HostView-{HOST_VERSION}.zip"
 EXTRAS = ("先看这里.md", "星露谷求助.md", "INSTALL.md", "PLAYER_GUIDE.md",
           "install.ps1", "farm_seats.example.json", "可选/双Codex与Gemini.json", "LICENSE")
 TITLE = f"星露谷协作-{VERSION}"
-DOWNLOAD = f"{TITLE}-Windows.zip"
+# GitHub 会从附件文件名中去掉中文，校验清单需要使用实际下载名。包内目录保留中文。
+DOWNLOAD = f"jizaihou-stardew-{VERSION}-Windows.zip"
 CONTROLLERS = (
     "farm_actions.py", "farm_arrival.py", "farm_crew.py", "farm_help.py",
     "farm_models.py", "farm_night.py", "farm_panel.py", "farm_permissions.py",
