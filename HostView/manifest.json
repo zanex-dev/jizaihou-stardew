@@ -1,0 +1,12 @@
+{
+  "Name": "Host View",
+  "Author": "zanex-dev",
+  "Version": "1.1.0",
+  "Description": "房主可点击画面按钮或按 Ctrl+F2，在只看房主和本地分屏之间切换。支持一至三名 Stardew MCP 助手。",
+  "UniqueID": "StardewTrio.HostView",
+  "EntryDll": "HostView.dll",
+  "MinimumApiVersion": "4.0.0",
+  "Dependencies": [
+    { "UniqueID": "Duckxy.StardewMCP", "MinimumVersion": "0.7.1" }
+  ]
+}

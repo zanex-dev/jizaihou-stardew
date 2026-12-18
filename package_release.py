@@ -1,0 +1,87 @@
+"""用已构建的模组生成 Windows 整包和校验文件，不读取实测目录或本地运行文件。"""
+import argparse
+from hashlib import sha256
+from io import BytesIO
+import json
+from pathlib import Path
+import re
+import tempfile
+from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
+
+
+ROOT = Path(__file__).resolve().parent
+DIST = ROOT / "StardewBridge" / "dist"
+VERSION = "0.5.0"
+MOD = f"StardewBridge-{VERSION}.zip"
+HOST_VERSION = "1.1.0"
+HOST_ADDON = f"可选/HostView-{HOST_VERSION}.zip"
+EXTRAS = ("先看这里.md", "星露谷求助.md", "INSTALL.md", "PLAYER_GUIDE.md",
+          "install.ps1", "farm_seats.example.json", "可选/双Codex与Gemini.json", "LICENSE")
+TITLE = f"星露谷协作-{VERSION}"
+DOWNLOAD = f"{TITLE}-Windows.zip"
+CONTROLLERS = (
+    "farm_actions.py", "farm_arrival.py", "farm_crew.py", "farm_help.py",
+    "farm_models.py", "farm_night.py", "farm_panel.py", "farm_permissions.py",
+    "farm_pot_order.py", "farm_seats.py", "farm_supplies.py", "farm_tasks.py", "stardew_plugin.py",
+)
+
+
+def controller(name):
+    data = (ROOT / name).read_bytes()
+    if name == "farm_crew.py":
+        text = data.decode("utf-8-sig")
+        for key in ("SAVE", "HOST"):
+            prefix = f'{key} = os.environ.get("STARDEW_TRIO_{key}", '
+            pattern = rf'(?m)^{re.escape(prefix)}"[^"\r\n]*"\)(?=\r?$)'
+            text, count = re.subn(pattern, prefix + '"")', text)
+            if count != 1:
+                raise ValueError(f"{name} 中的 {key} 配置已变化，请检查分发默认值")
+        data = text.encode("utf8")
+    compile(data, name, "exec")
+    return data
+
+
+def archive(files):
+    buffer = BytesIO()
+    with ZipFile(buffer, "w") as package:
+        for name, data in sorted(files.items()):
+            entry = ZipInfo(name)  # 固定时间戳，避免构建时间改变压缩包内容。
+            entry.create_system = 0
+            entry.external_attr = 0x20
+            package.writestr(entry, data, compress_type=ZIP_DEFLATED, compresslevel=9)
+    with ZipFile(buffer) as package:
+        if package.namelist() != sorted(files) or any(package.read(k) != v for k, v in files.items()):
+            raise ValueError("压缩包内容校验失败")
+    return buffer.getvalue()
+
+
+def mod_archive(folder, name, unique_id, version):
+    files = {f"{name}/{item}": (folder / item).read_bytes() for item in ("manifest.json", f"{name}.dll")}
+    info = json.loads(files[f"{name}/manifest.json"].decode("utf-8-sig"))
+    if (info.get("Version") != version or info.get("UniqueID") != unique_id
+            or info.get("EntryDll") != f"{name}.dll" or not files[f"{name}/{name}.dll"].startswith(b"MZ")):
+        raise ValueError(f"请先构建对应版本的 {name} {version}")
+    return archive(files)
+
+
+def build(output):
+    files = {name: controller(name) for name in CONTROLLERS}
+    files.update({name: (ROOT / name).read_bytes() for name in EXTRAS})
+    files[f"StardewBridge/dist/{MOD}"] = mod_archive(
+        DIST / "StardewBridge", "StardewBridge", "ZanexDev.StardewBridge", VERSION)
+    files[HOST_ADDON] = mod_archive(ROOT / "HostView", "HostView", "StardewTrio.HostView", HOST_VERSION)
+    bundle = archive({f"{TITLE}/{name}": data for name, data in files.items()})
+    checksum = f"{sha256(bundle).hexdigest()}  {DOWNLOAD}\n"
+    output.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output) as tmp:
+        for name, data in ((DOWNLOAD, bundle), ("SHA256.txt", checksum.encode("utf8"))):
+            staged = Path(tmp) / name
+            staged.write_bytes(data)
+            staged.replace(output / name)
+    print(output / DOWNLOAD, checksum.strip())
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="打包并逐项校验星露谷协作日常版，输出 SHA-256")
+    parser.add_argument("--output", type=Path, default=ROOT / "dist" / VERSION, help="默认输出到 dist 下的版本目录")
+    build(parser.parse_args().output)

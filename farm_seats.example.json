@@ -1,0 +1,21 @@
+{
+  "seats": {
+    "p2": {
+      "name": "Codex",
+      "backend": "codex",
+      "model": "gpt-6.3-astra"
+    },
+    "p3": {
+      "name": "Gemini",
+      "backend": "agy",
+      "model": "gemini-4-neon-medium"
+    },
+    "p4": {
+      "name": "P4",
+      "backend": "openai",
+      "model": "local-model",
+      "base_url": "http://127.0.0.1:11434/v1",
+      "api_key_env": "MY_KEY"
+    }
+  }
+}

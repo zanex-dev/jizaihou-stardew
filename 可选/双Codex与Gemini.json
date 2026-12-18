@@ -1,0 +1,19 @@
+{
+  "seats": {
+    "p2": {
+      "name": "Codex",
+      "backend": "codex",
+      "model": "gpt-6.3-astra"
+    },
+    "p3": {
+      "name": "Gemini",
+      "backend": "agy",
+      "model": "gemini-4-neon-medium"
+    },
+    "p4": {
+      "name": "P4",
+      "backend": "codex",
+      "model": "gpt-6.3-astra"
+    }
+  }
+}

@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.dll binary
+*.zip binary
+*.ps1 text eol=lf
+*.py text eol=lf
+*.cs text eol=lf

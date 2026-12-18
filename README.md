@@ -1,0 +1,114 @@
+# Jizaihou for Stardew Valley
+
+**[简体中文](README_ZH.md)** · [Windows setup](#windows-setup) · [Host controls](#host-controls) · [Player guide](PLAYER_GUIDE.md) · [Release notes](docs/releases/0.5.0.md#english) · [Changelog](CHANGELOG.md#festivals-and-minigames)
+
+Play Stardew Valley on one Windows PC with one to three AI farmhands. You host the farm as P1. Give each farmhand a plot, ask someone to finish watering, or send the team to check different crab pots. This companion plugin is maintained separately from [Jizaihou](https://github.com/zanex-dev/jizaihou).
+
+**Download `星露谷协作-0.5.0-Windows.zip` from the [v0.5.0 release](https://github.com/zanex-dev/jizaihou-stardew/releases/tag/v0.5.0).** That's the only ZIP you need. Use `SHA256.txt` to verify it. GitHub's `Source code` archives omit the compiled mods.
+
+Try the new [Festivals and Games tabs](PLAYER_GUIDE.md#festivals-and-minigames). Invite a player to dance, share a Grange Display, fish through the ice, play arcade games or aim a dart. The game handles scoring and rewards. Qi Coin and Star Token bets are disabled by default.
+
+## Two crab pots and three pieces of bait
+
+You have three pieces of regular bait and want to keep two for fishing. Use **F9** to designate a bait chest on the same map as the pots. Then assign one pot to each of two farmhands.
+
+We tried this with two farmhands carrying no bait. Each collected a crayfish. The first took one piece of bait from the chest to refill a pot. The second left the other pot empty. The task panel showed a separate result for each pot. The second read **箱余 2，保留 2** (two left in the chest, two reserved).
+
+| What you want to do | How it works |
+| --- | --- |
+| Finish watering after a farmhand runs out of energy | Start a watering relay. The next farmhand gets only the tiles known to be dry. Check any uncertain results in the game first. |
+| Keep five gold-quality parsnips for a bundle | Set the quality, quantity and reserve when shipping. With six in the bag, you can ship one. Repeat the same request with five left and the controller stops it. |
+| Upgrade one of two identical coops | Open Robin's construction menu. Pick the coop by location, review the cost, materials and build time, then confirm. The default limit for a farmhand's building upgrades and house renovations through the plugin is 0g per transaction. |
+| Hand the host a crayfish | Stand on adjacent tiles and select the item and recipient in the task panel. The item changes hands only when the recipient accepts in the game. |
+
+## What you need
+
+The community mod [StardewMCP](https://github.com/duckxy166/stardew-ai-agent) provides local split-screen and tools for movement, inventory and farm work. **StardewBridge** handles host shortcuts and game menus. The Python controller uses **Jizaihou** to read game state, route requests and pass replies between farmhands.
+
+| How you want to play | What to set up |
+| --- | --- |
+| Place and tend your own pots or designate a bait chest | Stardew Valley for Windows, SMAPI and the bundled StardewBridge mod |
+| Review requests and confirm building or workshop actions | Add Python 3.15 with `tkinter` and Jizaihou for the task panel |
+| Give one-off commands to water, harvest, move items or gather | Add StardewMCP with local split-screen to the controller setup. These commands work without a model. |
+| Call AI farmhands over or ask them to tend pots | Give each farmhand access to a signed-in CLI or a service that supports Chat Completions |
+| Hide the farmhands' views | StardewMCP and the optional Host View 1.1.0 mod in the ZIP |
+
+The Windows ZIP includes an [installation guide](INSTALL.md) and a [player guide](PLAYER_GUIDE.md) in English, alongside the [Chinese installation guide](先看这里.md) and [Chinese manual](星露谷求助.md). The task panel and in-game messages use Chinese. The English guide pairs the on-screen labels with their meanings.
+
+## Windows setup
+
+### Try the host shortcuts
+
+1. Back up your save and try a copy first. If you're upgrading, press **Ctrl+C** to stop the previous listener. Save and exit the game. Make sure SMAPI is installed.
+2. Extract the entire ZIP. Open PowerShell in the folder containing `install.ps1` and run `.\install.ps1` for the default Steam location. For another location, run `.\install.ps1 -Game (Read-Host "Game directory")`. This installs StardewBridge only. If you plan to add P4 or rename a farmhand, you can set up the roster below first and add `-SyncNames` when installing.
+3. Launch through SMAPI and load your farm. **Choose a chest before assigning work. Selecting, changing or clearing the bait chest clears existing requests.** Stand next to a regular wooden or stone chest, point at it and press **F9**. Look for **已指定鱼饵箱，给房主留 2 份** (bait chest selected, two reserved for the host). Press **F9** on the same chest again to clear the selection.
+
+Select a crab pot on your toolbar, point at an adjacent water tile and press **Alt+F5** to place it. Use **Shift+F7** to collect the catch and rebait your own pot.
+
+### Set up farmhands
+
+1. Run the game and scripts under the same Windows account. In StardewMCP, set `SplitScreen = true`, enable the seats you plan to use, and use external control for the farmhands. Give each farmhand a cabin. To install Jizaihou from source, run `python -m pip install -e . --no-deps` in the **Jizaihou** source directory. Check the environment with `python -c "import jizaihou, tkinter"`.
+2. By default, P2 is named `Codex` and uses Codex CLI. P3 is named `Gemini` and uses `agy`. Sign in to the CLIs you use. To change the lineup or models, copy the [seat configuration](farm_seats.example.json) or the [two Codex farmhands plus Gemini example](可选/双Codex与Gemini.json) to `farm_seats.json` beside `install.ps1`. Keep only the seats you use. Match each unique character name exactly and choose models your account can access.
+3. If you add P4 or change a name, close the game and run `.\install.ps1 -SyncNames` in the extracted folder. Include `-Game` for a custom location. This syncs the roster to StardewBridge. You still need to set up the characters and split-screen in the game and StardewMCP.
+4. Load your farm through SMAPI. In the extracted folder, run the two queries below. Copy `save` and `pots.player` from the `host` output into the prompts. Keep the digits at the end of the save folder name. Check `farm` for the players who have joined.
+
+```powershell
+python -X utf8 farm_help.py host
+python -X utf8 farm_help.py farm
+$env:STARDEW_TRIO_SAVE = Read-Host "Save folder name"
+$env:STARDEW_TRIO_HOST = Read-Host "Host character name"
+```
+
+Run `python -X utf8 farm_help.py assist` in the same window. For replies only, replace `assist` with `listen`. Wait until at least one farmhand is ready, the game is unpaused and the terminal shows **求助模式已启动** (listener started). Requests made before startup are skipped.
+
+### Host controls
+
+| Shortcut | What happens |
+| --- | --- |
+| **F6** | **Clears all existing requests, including daily crab pot rounds.** In `assist` mode, a farmhand who accepts tries to reach the tile where you called. Step aside to make room. |
+| **F5** | Point at a nearby crab pot from the shore. A farmhand can tend their own pot or an unowned one. |
+| **Shift**, **Ctrl** or **Shift+Alt** with **F5** or **F6** | Choose P2, P3 or P4, respectively. Without a modifier, the first available farmhand can accept, decline or pass the request on. |
+| **Ctrl+Shift+F5** | Toggle daily rounds for an assigned pot until you return to the title screen. |
+| **Ctrl+F7** or **F7** | Ctrl+F7 cancels the selected pot's assignment. F7 cancels all requests and stops minigame input for everyone. Actions already sent to the game may finish. |
+
+Stop the listener with **Ctrl+C** and wait for it to exit before running one-off commands. For the task panel alone, run the `host` query, set both environment variables and run `python -X utf8 farm_panel.py`. Set the variables again in each new PowerShell window.
+
+### Host View
+
+With the game closed, extract the `HostView` folder from `可选\HostView-1.1.0.zip` into the game's `Mods` directory. Host View starts in host-only mode. Once the farmhands arrive, close menus and chat. Click **显示分屏** (show split-screen) or **只看房主** (host only), or press **Ctrl+F2**. Farmhands stay connected. Restore split-screen for decisions that players need to make in their own views.
+
+## Tested setup and limits
+
+- We tested local split-screen on Windows with Stardew Valley 1.6.15, SMAPI 4.5.2, StardewMCP 0.8.0, Python 3.15 and Jizaihou 0.10.0. Some festival and minigame tests used prepared scenes on a copy of a farm. Online multiplayer remains untested.
+- P2 and P4 shared a Codex login while P3 used Gemini. Gemini failed on the first inventory query. On the next run, all three farmhands read their own inventories. We tested the Chat Completions connection only with a local mock service.
+- Model requests can include farm state, chat and tasks. For API access, put the key in an environment variable and set `api_key_env` to the variable's name.
+- After a timeout or an unclear result, check the game before repeating the action. When reporting a problem, include versions, enabled seats and steps to reproduce it. Remove save and character names and API keys.
+
+## Build and test
+
+[StardewBridge](StardewBridge/) and [Host View](HostView/) are SMAPI mods. [stardew_plugin.py](stardew_plugin.py) registers the game commands with Jizaihou. [farm_help.py](farm_help.py) routes requests and handoffs, [farm_tasks.py](farm_tasks.py) handles one-off jobs and [farm_panel.py](farm_panel.py) opens the task panel.
+
+For offline tests, use Windows, PowerShell 7 (`pwsh`) and Python 3.15 with `tkinter` and `jizaihou` available. Run the following from the repository root. The distribution tests simulate installation in a temporary directory.
+
+```powershell
+python -B -X utf8 -m unittest discover -s . -p "test_*.py"
+```
+
+For a Windows build, you also need the installed game and SMAPI assemblies. Host View reads `Mods\StardewMCP\StardewMCP.dll` from the game directory. Build both mods before running the [packaging script](package_release.py).
+
+```powershell
+$game = Read-Host "Game directory with SMAPI and StardewMCP"
+pwsh -NoProfile -File .\StardewBridge\build.ps1 -Game $game
+pwsh -NoProfile -File .\HostView\build.ps1 -Game $game
+python -B -X utf8 package_release.py
+```
+
+For the default Steam location, the first build command can be shortened to `pwsh -NoProfile -File .\StardewBridge\build.ps1`. The packaging script writes `星露谷协作-0.5.0-Windows.zip` and `SHA256.txt` to `dist\0.5.0`. Extract that ZIP and run `install.ps1` from the extracted folder so the installer can find the nested mod archive.
+
+<!-- license-std:start block="readme-license-en" -->
+## License
+
+- **License**: [`PolyForm-Noncommercial-1.0.0`](LICENSE) (Noncommercial Source-Available; [official text](https://polyformproject.org/licenses/noncommercial/1.0.0)). Uses outside its Permitted Purpose require prior written authorization from [`zanex-dev`](https://github.com/zanex-dev).
+
+**External Contributions**: Feedback and bug reports via Issues are welcome. Without a prior written contributor license agreement granting `zanex-dev` commercial dual-licensing rights, external code pull requests are not merged and external copyrightable patches or contributions submitted via Issues, Discussions, or other channels are not incorporated (factual feedback may be independently re-implemented).
+<!-- license-std:end -->
