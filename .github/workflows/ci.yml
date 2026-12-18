@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    name: Windows offline tests
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check PowerShell and C# syntax
+        shell: pwsh
+        run: |
+          foreach ($file in Get-ChildItem install.ps1, StardewBridge/*.ps1, HostView/*.ps1) {
+            $errors = $null
+            $null = [System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors)
+            if ($errors) { throw ($errors -join "`n") }
+          }
+          foreach ($file in Get-ChildItem StardewBridge/*.cs, HostView/*.cs) {
+            $source = [IO.File]::ReadAllText($file.FullName)
+            $tree = [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($source, $null, $file.FullName)
+            $errors = $tree.GetDiagnostics() | Where-Object Severity -eq Error
+            if ($errors) { throw ($errors -join "`n") }
+          }
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.15"
+
+      - name: Check out Jizaihou 0.10.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: zanex-dev/jizaihou
+          ref: cb98fbc2e66249dd97f2934273cc9efa1149f82b
+          path: .ci/jizaihou
+          sparse-checkout: jizaihou
+          persist-credentials: false
+
+      - name: Test controllers, panel, packaging and installation
+        env:
+          PYTHONPATH: ${{ github.workspace }}/.ci/jizaihou
+        run: python -B -X utf8 -m unittest discover -s . -p "test_*.py" -v
