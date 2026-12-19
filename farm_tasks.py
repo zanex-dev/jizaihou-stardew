@@ -160,6 +160,124 @@ def store(seat, item_id, quality, quantity, location, tile, keep=0):
         return _receipt(seat, catalog, day, before, text, verified, item_id, quality, -quantity, chest=True)
 
 
+def _ship_once(seat, catalog, day, before, item_id, quality, quantity, label):
+    text, ok = crew.call(seat, "ship", catalog=catalog, item=label, quantity=quantity,
+                         reason="Ship confirmed supplies")
+    if text.startswith("[no_path] Can't reach the shipping bin:") and _bag(seat,catalog,day)==before:
+        return dict(status="blocked", seat=seat, id=item_id, quality=quality, text=text, delta=0)
+    verified = ok and text.startswith(f"Shipped {quantity}x {label} (worth about ")
+    return _receipt(seat, catalog, day, before, text, verified, item_id, quality, -quantity)
+
+
+def ship_locked(seat, item_id, quantity, *, keep, day, catalog, stamp, local_stamp, authorized):
+    """农活只用本席原版出货菜单。走路和投放分开，未知结果绝不重发。"""
+    import farm_actions
+    from farm_life import PRODUCE
+
+    def check():
+        if authorized() is not True or _state(seat, day)[2]["location"] != "Farm":
+            raise RuntimeError("出货授权已变化，请核对本席和背包。")
+
+    def press(view, op, shipment=None):
+        buttons = [b for b in view["buttons"] if b["op"] == op and b["confirm"] is True
+                   and b.get("shipment") == shipment]
+        if len(buttons) != 1:
+            raise RuntimeError("未找到唯一的本席出货操作，请重新核对。")
+        check()
+        return farm_actions.submit(seat, buttons[0]["id"], confirmed=True)
+
+    def ready(session, *, walking=None, last=None):
+        # 副屏可能尚在收工具，或刚返回上一笔回执，还没发布下一组按钮。这里只读等候。
+        deadline = time.monotonic() + (95 if walking else 4)
+        while True:
+            check()
+            view = farm_actions.list_actions(seat)
+            if view["session"] != session or view.get("map") != "Farm" or not view.get("focused"):
+                raise RuntimeError("出货场景变化，已停止。")
+            if (walking or last) and (view.get("receipt") or {}).get("request") != (walking or last):
+                raise RuntimeError("出货被其他操作替换。")
+            if view.get("busy"):
+                if not walking or not view.get("shipping"):
+                    raise RuntimeError("本席已在执行其他操作。")
+            else:
+                if walking and view.get("stopped") == "无路到出货箱":
+                    return None
+                if walking and view.get("stopped") != "已到出货箱旁":
+                    raise RuntimeError(view.get("stopped") or "出货行走未核实。")
+                panel = view["panels"].get("ship") or {}
+                if panel.get("adjacent"):
+                    if any(b["op"] == "ship.send" for b in view["buttons"]):
+                        return view
+                elif not last and not walking and any(b["op"] == "ship.walk" for b in view["buttons"]):
+                    return view
+            if time.monotonic() >= deadline:
+                raise RuntimeError("未确认出货箱或本席按钮。")
+            time.sleep(.2)
+
+    def approach(session):
+        view = ready(session)
+        if view["panels"]["ship"]["adjacent"]:
+            return view
+        reply = press(view, "ship.walk")
+        if reply["result"] == "无路到出货箱":
+            return None
+        if reply["result"] != "已开始走向出货箱":
+            raise RuntimeError(reply["result"])
+        request = reply["request"]
+        try:
+            result = ready(session, walking=request)
+            request = None
+            return result
+        finally:
+            # 只停本次走路。首个回执与停止按钮可能相隔一个刷新周期。
+            if request:
+                for _ in range(8):
+                    now = farm_actions.list_actions(seat)
+                    if (now["session"] != session or not now.get("shipping")
+                            or (now.get("receipt") or {}).get("request") != request):
+                        break
+                    stop = next((b for b in now["buttons"] if b["op"] == "play.stop"), None)
+                    if stop:
+                        farm_actions.submit(seat, stop["id"])
+                        break
+                    time.sleep(.2)
+
+    try:
+        if type(day) is not int or not stamp or not local_stamp or item_id not in PRODUCE:
+            raise RuntimeError("未核实农场、日期或作物。")
+        check()
+        before = _bag(seat, catalog, day)
+        stack = _outgoing(before, item_id, "normal", quantity, keep)
+        if (stack.get("safe") is not True or stack.get("stamp") != stamp or stack["count"] != keep+quantity
+                or sum(i["id"] == item_id for i in before) != 1):
+            raise RuntimeError("作物不是已确认的唯一普通堆叠，停止出货。")
+        session = farm_actions.list_actions(seat)["session"]
+        view = approach(session)
+        check()
+        if _bag(seat, catalog, day) != before:
+            raise RuntimeError("出货途中背包变化，未投放。")
+        if view is None:
+            return 0
+        # 原版左键交整堆，右键交一份。与此前库存合堆时，每一份都重验身份和余量。
+        remaining = quantity
+        while remaining:
+            count = keep + remaining
+            n = 1 if keep else remaining
+            expected = dict(id=item_id, slot=stack["slot"], stamp=local_stamp, count=count, quantity=n)
+            receipt = press(view, "ship.send", expected)
+            if receipt["result"] != f"已核实出货 ×{n}":
+                raise RuntimeError(receipt["result"])
+            check()
+            after = [dict(i, count=count-n) if i is stack else i for i in before if i is not stack or count>n]
+            _bag(seat, catalog, day, expected=lambda bag: bag == after)
+            remaining -= n
+            if remaining:
+                view = ready(session, last=receipt["request"])
+        return quantity
+    except (SystemExit, OSError, ValueError, KeyError) as exc:
+        raise RuntimeError("出货停止，未重试，请核对存档和物品。" + str(exc)) from exc
+
+
 def ship(seat, item_id, quality, quantity, *, keep, confirm=False):
     """按指定 ID 和品质出货。上游只取同名首堆，且没有品质参数。"""
     if confirm is not True:
@@ -177,11 +295,7 @@ def ship(seat, item_id, quality, quantity, *, keep, confirm=False):
             raise ValueError("出货只取第一堆，首堆份数不足")
         if _state(seat, day)[2]["location"] != "Farm":
             raise RuntimeError("已离开 Farm，停止出货")
-        label = stack["mcpName"]
-        text, ok = crew.call(seat, "ship", catalog=catalog, item=label, quantity=quantity,
-                             reason="Ship confirmed supplies")
-        verified = ok and text.startswith(f"Shipped {quantity}x {label} (worth about ")
-        return _receipt(seat, catalog, day, before, text, verified, item_id, quality, -quantity)
+        return _ship_once(seat, catalog, day, before, item_id, quality, quantity, stack["mcpName"])
 
 
 def take(seat, item, quality, quantity, location, tile):

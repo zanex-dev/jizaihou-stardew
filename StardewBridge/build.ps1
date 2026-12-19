@@ -11,9 +11,10 @@ $names = @(
 $refs = foreach ($name in $names) {
     [Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile((Join-Path $Game "$name.dll"))
 }
-$trees = foreach ($file in 'ModEntry.cs','JrpServer.cs','CrabPots.cs','FarmPreview.cs','PotOrder.cs','BaitChest.cs',
+$trees = foreach ($file in 'ModEntry.cs','JrpServer.cs','CrabPots.cs','FarmPreview.cs','FarmRoutine.cs','CommunityNeeds.cs','PotOrder.cs','BaitChest.cs','Depot.cs','Neighbors.cs','Shipping.cs','BinPassage.cs',
         'Actions.cs','Construction.cs','House.cs','Delivery.cs','Workshop.cs','Social.cs','Budget.cs','Seats.cs',
-        'Arcade.cs','Booths.cs','Festivals.cs','Casino.cs','Admission.cs','FairGames.cs') {
+        'Arcade.cs','ArcadePlay.cs','Excursion.cs','Booths.cs','Festivals.cs','FestivalDays.cs','FestivalEvents.cs','FestivalTrade.cs','FestivalCavern.cs','FestivalSurvival.cs','FestivalTeam.cs','FestivalEntrance.cs',
+        'Casino.cs','Admission.cs','FairGames.cs') {
     $path = Join-Path $PSScriptRoot $file
     [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText(
         [IO.File]::ReadAllText($path), [Microsoft.CodeAnalysis.CSharp.CSharpParseOptions]::Default, $path)

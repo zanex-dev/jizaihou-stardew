@@ -1,22 +1,27 @@
 param([string]$Game = "${env:ProgramFiles(x86)}\Steam\steamapps\common\Stardew Valley")
 $ErrorActionPreference = 'Stop'
-$path = Join-Path $PSScriptRoot 'Booths.cs'
-$tree = [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText(
-    [IO.File]::ReadAllText($path), [Microsoft.CodeAnalysis.CSharp.CSharpParseOptions]::Default, $path)
+$trees = foreach ($name in 'Booths.cs','FairGames.cs') {
+    $path = Join-Path $PSScriptRoot $name
+    [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText(
+        [IO.File]::ReadAllText($path), [Microsoft.CodeAnalysis.CSharp.CSharpParseOptions]::Default, $path)
+}
 $refs = foreach ($name in 'System.Private.CoreLib','netstandard','mscorlib','System.Runtime',
     'System.Collections','System.Text.Json','System.Memory','System.Xml.ReaderWriter','System.Private.Xml',
     'MonoGame.Framework','Stardew Valley','StardewValley.GameData','StardewModdingAPI',
-    'smapi-internal\SMAPI.Toolkit.CoreInterfaces','xTile') {
+    'smapi-internal\SMAPI.Toolkit.CoreInterfaces','xTile','System.ObjectModel') {
     [Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile((Join-Path $Game "$name.dll"))
 }
 $options = [Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new(
     [Microsoft.CodeAnalysis.OutputKind]::DynamicallyLinkedLibrary)
+$dependencies = foreach($name in 'Admission.cs','Casino.cs','Budget.cs','Seats.cs') {
+    [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText([IO.File]::ReadAllText((Join-Path $PSScriptRoot $name)))
+}
 $build = [Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('BoothCheck',
-    [Microsoft.CodeAnalysis.SyntaxTree[]]@($tree),[Microsoft.CodeAnalysis.MetadataReference[]]$refs,$options)
+    [Microsoft.CodeAnalysis.SyntaxTree[]]($trees+$dependencies),[Microsoft.CodeAnalysis.MetadataReference[]]$refs,$options)
 $result = $build.Emit([IO.Stream]::Null)
 $result.Diagnostics | Where-Object Severity -ne 'Hidden' | ForEach-Object { $_.ToString() }
 if (!$result.Success) { throw 'Booth compilation failed' }
-Write-Output 'Booths compiled against installed game and SMAPI.'
+Write-Output 'Booths and FairGames compiled against installed game and SMAPI.'
 
 # 确认本机 SMAPI 的输入样本仍按帧覆盖。无需加载游戏进程或写入游戏目录。
 [void][Reflection.Assembly]::LoadFrom((Join-Path $Game 'smapi-internal\Mono.Cecil.dll'))
@@ -48,8 +53,10 @@ namespace StardewValley
     {
         public MouseState MouseState { get; private set; }
         public KeyboardState Keys;
+        public KeyboardState KeyboardState {get=>Keys;private set=>Keys=value;}
         public KeyboardState GetKeyboardState() => Keys;
-        public GamePadState GetGamePadState() => default;
+        public GamePadState Pad;
+        public GamePadState GetGamePadState() => Pad;
         public void Override() => MouseState = new MouseState(78, 90, 40, ButtonState.Pressed, 0, 0, 0, 0);
         public MouseState GetMouseState() => MouseState;
         public void Refresh(ButtonState left = ButtonState.Released) =>
@@ -86,11 +93,20 @@ namespace StardewValley
     }
     public class Location
     {
+        public object afterQuestion;
+        public string lastQuestionKey;
         public bool isTileOnMap(int x, int y) => x >= 0 && y >= 0;
         public bool isTileFishable(int x, int y) => x <= 10 && y == 7;
     }
+    public class Event
+    {
+        public bool playerControlSequence = true, specialEventVariable2;
+        public string playerControlSequenceID = "fair";
+        public bool isSpecificFestival(string name) => name == "fall16";
+    }
     public static class Game1
     {
+        public static Event CurrentEvent;
         public static Farmer player = new();
         public static IMinigame currentMinigame;
         public static object activeClickableMenu;
@@ -102,6 +118,19 @@ namespace StardewValley
         public static Rectangle viewport;
         public static bool Fading;
         public static bool IsFading() => Fading;
+    }
+}
+namespace StardewValley.Buildings
+{
+    public class ShippingBin
+    {
+        public bool otherMod;
+        public bool doAction(Vector2 tile,Farmer who)
+        {
+            if(Game1.input.GetMouseState().RightButton != ButtonState.Pressed) return false;
+            if(otherMod)Game1.input.Override();
+            return who==Game1.player;
+        }
     }
 }
 namespace StardewValley.Tools
@@ -120,6 +149,32 @@ namespace StardewValley.Tools
 }
 namespace StardewValley.Menus
 {
+    public class StrengthGame
+    {
+        private bool clicked;
+        private float power = 98;
+        public int Clicks, xPositionOnScreen, yPositionOnScreen;
+        public void Peak() => power=99;
+        public void receiveLeftClick(int x,int y) { clicked=true; ++Clicks; }
+    }
+    public class WheelSpinGame {}
+    public class ClickableComponent : Component {}
+    public class NumberSelectionMenu
+    {
+        public ClickableComponent leftButton, rightButton, okButton;
+        public void receiveLeftClick(int x,int y) => throw new Exception("unexpected wager");
+    }
+    public record Response(string responseKey);
+    public class DialogueBox
+    {
+        public bool isQuestion, transitioning;
+        public int safetyTimer, selectedResponse;
+        public object characterDialogue;
+        public Response[] responses;
+        public List<ClickableComponent> responseCC;
+        public void performHoverAction(int x,int y) => throw new Exception("unexpected hover");
+        public void receiveLeftClick(int x,int y) => throw new Exception("unexpected choice");
+    }
     public class Component { public Rectangle bounds = new(12,24,64,64); }
     public class Grid
     {
@@ -226,6 +281,11 @@ namespace StardewValley.Minigames
 }
 namespace StardewBridge
 {
+    internal static class Budget { public static int WheelLimit() => 0; }
+    internal static class Admission {
+        public static bool InExitDialogue(object game) => false;
+        public static bool IsTransitioning() => Game1.IsFading();
+    }
     public static class BoothChecks
     {
         static readonly Booths booth = new();
@@ -256,9 +316,68 @@ namespace StardewBridge
             booth.Tick();
             return Game1.input.GetMouseState().LeftButton == ButtonState.Pressed;
         }
+        static void Strength()
+        {
+            var fair = new FairGames();
+            Game1.CurrentEvent = new Event();
+            var input = Game1.input;
+            JsonElement Offers() => JsonSerializer.SerializeToElement(fair.Read()).GetProperty("actions");
+            foreach (var takeover in new Action[] {
+                () => input.Pad = new GamePadState(Vector2.UnitX,Vector2.Zero,0,0,default(Buttons)),
+                () => input.Pad = new GamePadState(Vector2.Zero,Vector2.Zero,0,0,Microsoft.Xna.Framework.Input.Buttons.DPadRight),
+                () => input.Pad = new GamePadState(Vector2.Zero,Vector2.Zero,0,1,default(Buttons)),
+                () => input.Keys = new KeyboardState(Keys.X),
+                () => input.Refresh(ButtonState.Pressed)
+            })
+            {
+                var menu = new StrengthGame();
+                Game1.activeClickableMenu = menu;
+                var swing = Offers()[0];
+                Check(swing.GetProperty("confirm").GetBoolean(),"strength confirmation");
+                var args = swing.GetProperty("args");
+                fair.Run("fair.swing",args);
+                fair.Tick();
+                Check(fair.Busy && menu.Clicks==0,"strength waits for peak");
+                takeover();
+                menu.Peak();
+                fair.Tick();
+                Check(!fair.Busy && menu.Clicks==0,"manual takeover prevents peak strike");
+                fair.Run("fair.swing",args);
+                Check(!fair.Busy && Offers().GetArrayLength()==0,"no new swing during takeover");
+                input.Pad=default;input.Keys=default;input.Refresh();
+                fair.Tick();
+                Check(!fair.Busy && menu.Clicks==0,"no delayed swing on release");
+                fair.Run("fair.swing",Offers()[0].GetProperty("args"));
+                fair.Tick();
+                Check(!fair.Busy && menu.Clicks==1 && Offers().GetArrayLength()==0,"one freshly confirmed strike");
+            }
+            Game1.CurrentEvent=null;
+            Game1.activeClickableMenu=null;
+        }
         public static int Run()
         {
             Game1.input.Refresh();
+            Strength();
+            var bin=new StardewValley.Buildings.ShippingBin();
+            var originalMouse=Game1.input.GetMouseState();
+            Check(Booths.OpenBin(bin,Vector2.Zero) && Game1.input.GetMouseState()==originalMouse,"bin action restores right click before returning");
+            Game1.input.Keys=new(Keys.LeftShift);
+            Check(!Booths.OpenBin(bin,Vector2.Zero),"cannot open during takeover");
+            Game1.input.Keys=default;
+            bin.otherMod=true;
+            Check(Booths.OpenBin(bin,Vector2.Zero) && Game1.input.GetMouseState().X==78,"bin respects changed input state");
+            Game1.input.Refresh();
+            Check(Booths.HoldMove(1) && Game1.input.Keys.IsKeyDown(Keys.Right),"one frame move");
+            Booths.ReleaseFrame();Check(Game1.input.Keys==default,"restore movement");
+            Check(Booths.HoldMove(0),"one frame up");
+            Game1.input.Keys=new(Keys.X);Booths.ReleaseFrame();
+            Check(Game1.input.Keys.IsKeyDown(Keys.X) && !Booths.HoldMove(3),"preserve other input");
+            Game1.input.Keys=default;
+            Game1.Fading=true;
+            Check(Booths.CanMoveInput(true) && !Booths.CanMoveInput() && !Booths.HoldMove(0),"fade can be observed without moving");
+            Game1.input.Keys=new(Keys.X);
+            Check(!Booths.CanMoveInput(true),"manual takeover during fade");
+            Game1.Fading=false;Game1.input.Keys=default;
             Check(booth.Read() == null, "unrelated game");
             var d = new Darts();
             Game1.currentMinigame = d;
@@ -353,6 +472,10 @@ namespace StardewBridge
             Check(booth.Run("booth.claim", claim.GetProperty("args")).Contains("已领取"), "single prize");
             booth.Run("booth.claim", claim.GetProperty("args"));
             Check(owner.Items.Count == 1 && menu.Clicks == 2 && Buttons().GetArrayLength() == 0, "claim once");
+            var stack=new Item{Stack=20};
+            menu.ItemsToGrabMenu.actualInventory[0]=stack;
+            Check(Buttons().GetArrayLength()==0,"crane continues to require single prizes");
+            Check(Booths.Claim(menu,0).Contains("×20") && owner.Items.Contains(stack),"native reward stack counted");
             Game1.Fading = false;
             Game1.activeClickableMenu = null;
 
@@ -434,7 +557,7 @@ namespace StardewBridge
 '@
 $tests = [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($fixture)
 $mock = [Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('BoothOffline',
-    [Microsoft.CodeAnalysis.SyntaxTree[]]@($tree,$tests),[Microsoft.CodeAnalysis.MetadataReference[]]$refs[0..9],$options)
+    [Microsoft.CodeAnalysis.SyntaxTree[]]($trees+$tests),[Microsoft.CodeAnalysis.MetadataReference[]]$refs[0..9],$options)
 $buffer = [IO.MemoryStream]::new()
 $result = $mock.Emit($buffer)
 if (!$result.Success) {

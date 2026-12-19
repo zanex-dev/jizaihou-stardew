@@ -3,7 +3,7 @@ from contextlib import nullcontext
 from unittest import TestCase
 from unittest.mock import patch
 import farm_actions as a
-from farm_panel import summary
+from farm_panel import place, summary
 
 
 class FestivalTest(TestCase):
@@ -57,3 +57,12 @@ class FestivalTest(TestCase):
         self.assertIn("48 → 22, 33", summary("booth", {"prizes":[dict(x=48,y=33),dict(x=48,y=22)]}))
         self.assertIn("第 2 格", summary("booth",dict(phase="Rewards",prizes=[dict(slot=1,name="奖品",count=1)])))
         self.assertIn("额度还剩 90", summary("casino", dict(coins=40,spent=10,remaining=90)))
+
+    def test_passive_venues_and_squid_progress(self):
+        self.assertEqual(place("Submarine"), "夜市潜艇")
+        self.assertEqual(place("DesertFestival"), "沙漠节")
+        tiers = [dict(target=1, claimed=True), dict(target=3, claimed=False), dict(target=5, claimed=False)]
+        text = summary("festival", dict(status="鱿鱼节", score=3, tiers=tiers))
+        self.assertIn("1 条已发奖", text)
+        self.assertIn("3 条可领", text)
+        self.assertIn("5 条还差 2", text)

@@ -1,4 +1,4 @@
-"""在一次性目录中模拟 0.5.0 打包和升级。测试程序集不含游戏代码。"""
+"""在一次性目录中模拟 0.7.0 打包和升级。测试程序集不含游戏代码。"""
 import contextlib
 import io
 from hashlib import sha256
@@ -36,7 +36,7 @@ class Distribution(unittest.TestCase):
         (self.source / "farm_seats.json").write_text("DO_NOT_SHIP", encoding="utf8")
         module = tmp / "fixture" / "StardewBridge"
         module.mkdir(parents=True)
-        manifest = dict(UniqueID="ZanexDev.StardewBridge", Version="0.5.0", EntryDll="StardewBridge.dll")
+        manifest = dict(UniqueID="ZanexDev.StardewBridge", Version="0.7.0", EntryDll="StardewBridge.dll")
         (module / "manifest.json").write_text(json.dumps(manifest), encoding="utf8")
         compiled = powershell("""
             $opts = [Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new(
@@ -57,7 +57,7 @@ class Distribution(unittest.TestCase):
               contextlib.redirect_stdout(io.StringIO())):
             release.build(tmp / "out")
         self.bundle = tmp / "out" / release.DOWNLOAD
-        self.assertEqual(self.bundle.name, "jizaihou-stardew-0.5.0-Windows.zip")
+        self.assertEqual(self.bundle.name, "jizaihou-stardew-0.7.0-Windows.zip")
         checksum = (self.bundle.parent / "SHA256.txt").read_text(encoding="utf8")
         self.assertEqual(checksum, sha256(self.bundle.read_bytes()).hexdigest() + "  " + self.bundle.name + "\n")
         self.install = tmp / release.TITLE
@@ -80,18 +80,25 @@ class Distribution(unittest.TestCase):
         """, SCRIPT=self.install/"install.ps1", GAME=self.game, SYNC=sync, **env)
         self.assertEqual(result.returncode==0,expect_success,result.stderr)
         self.assertFalse(list(self.game.glob(".StardewBridge-*")))
+        if expect_success:
+            self.assertEqual((self.config.parent/"LICENSE").read_bytes(), (self.source/"LICENSE").read_bytes())
 
     def test_bundle_and_sync_names(self):
         with ZipFile(self.bundle) as package:
             names={k.removeprefix(release.TITLE+"/") for k in package.namelist()}
             self.assertEqual(names,{*release.CONTROLLERS,"farm_seats.example.json","星露谷求助.md",
-                                    "install.ps1","StardewBridge/dist/StardewBridge-0.5.0.zip",
-                                    "先看这里.md", "INSTALL.md", "PLAYER_GUIDE.md",
+                                    "install.ps1","StardewBridge/dist/StardewBridge-0.7.0.zip",
+                                    "先看这里.md", "INSTALL.md", "PLAYER_GUIDE.md", "MINING.md",
                                     "可选/双Codex与Gemini.json", "LICENSE", "可选/HostView-1.1.0.zip"})
-            for guide in ("先看这里.md", "星露谷求助.md", "INSTALL.md", "PLAYER_GUIDE.md"):
+            for guide in ("先看这里.md", "星露谷求助.md", "INSTALL.md", "PLAYER_GUIDE.md", "MINING.md"):
                 self.assertEqual((self.install/guide).read_bytes(), (self.source/guide).read_bytes())
-            with ZipFile(io.BytesIO(package.read(release.TITLE+"/可选/HostView-1.1.0.zip"))) as inner:
-                self.assertEqual(set(inner.namelist()), {"HostView/HostView.dll","HostView/manifest.json"})
+            license_bytes = (self.source/"LICENSE").read_bytes()
+            self.assertEqual(package.read(release.TITLE+"/LICENSE"), license_bytes)
+            for mod, path in (("StardewBridge", "StardewBridge/dist/"+release.MOD),
+                              ("HostView", release.HOST_ADDON)):
+                with self.subTest(mod=mod), ZipFile(io.BytesIO(package.read(release.TITLE+"/"+path))) as inner:
+                    self.assertCountEqual(inner.namelist(), [f"{mod}/{mod}.dll", f"{mod}/manifest.json", f"{mod}/LICENSE"])
+                    self.assertEqual(inner.read(f"{mod}/LICENSE"), license_bytes)
             self.assertIn("farm_seats.py",names)
             self.assertFalse(any(b"DO_NOT_SHIP" in package.read(k) for k in package.namelist()))
         controller=(self.install/"farm_crew.py").read_text(encoding="utf8")
@@ -114,6 +121,19 @@ class Distribution(unittest.TestCase):
         self.assertEqual(json.loads(self.config.read_text("utf8")),dict(old,Names={"p4":"夏禾"}))
         saved=self.game/"_versions"/"StardewBridge_v1"/"config.json"
         self.assertEqual(json.loads(saved.read_text("utf8")),old)
+
+    def test_missing_bridge_license_preserves_previous_install(self):
+        self.config.parent.mkdir(parents=True)
+        self.config.write_bytes(b'{"P2":500}')
+        bridge = self.install/"StardewBridge"/"dist"/release.MOD
+        with ZipFile(bridge) as package:
+            files = {k: package.read(k) for k in package.namelist() if k != "StardewBridge/LICENSE"}
+        for extra in ({}, {"StardewBridge/unexpected.txt": b"wrong file"}):
+            with self.subTest(extra=bool(extra)):
+                bridge.write_bytes(release.archive(files | extra))
+                self.run_install(False, expect_success=False)
+                self.assertEqual(self.config.read_bytes(), b'{"P2":500}')
+                self.assertFalse((self.game/"_versions").exists())
 
     def test_default_install_and_invalid_sync(self):
         malformed=self.source/"farm_seats.json"

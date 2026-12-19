@@ -1,6 +1,6 @@
 param([string]$Game = "${env:ProgramFiles(x86)}\Steam\steamapps\common\Stardew Valley")
 $ErrorActionPreference = 'Stop'
-$trees = foreach ($name in 'Budget.cs','Seats.cs','Actions.cs','Casino.cs') {
+$trees = foreach ($name in 'Budget.cs','Seats.cs','Actions.cs','Casino.cs','Admission.cs') {
     $path = Join-Path $PSScriptRoot $name
     [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText(
         [IO.File]::ReadAllText($path), [Microsoft.CodeAnalysis.CSharp.CSharpParseOptions]::Default, $path)
@@ -8,13 +8,13 @@ $trees = foreach ($name in 'Budget.cs','Seats.cs','Actions.cs','Casino.cs') {
 $refs = foreach ($name in 'System.Private.CoreLib','netstandard','mscorlib','System.Runtime',
     'System.Collections','System.ObjectModel','System.Text.Json','System.Memory','System.Xml.ReaderWriter','System.Private.Xml',
     'MonoGame.Framework','Stardew Valley','StardewValley.GameData','StardewModdingAPI',
-    'smapi-internal\SMAPI.Toolkit.CoreInterfaces') {
+    'smapi-internal\SMAPI.Toolkit.CoreInterfaces','xTile') {
     [Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile((Join-Path $Game "$name.dll"))
 }
 $options = [Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new(
     [Microsoft.CodeAnalysis.OutputKind]::DynamicallyLinkedLibrary)
 $build = [Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('BudgetCheck',
-    [Microsoft.CodeAnalysis.SyntaxTree[]]$trees[0,1,3],[Microsoft.CodeAnalysis.MetadataReference[]]$refs,$options)
+    [Microsoft.CodeAnalysis.SyntaxTree[]]$trees[0,1,3,4],[Microsoft.CodeAnalysis.MetadataReference[]]$refs,$options)
 $result = $build.Emit([IO.Stream]::Null)
 if (!$result.Success) { throw ($result.Diagnostics -join [Environment]::NewLine) }
 Write-Output 'Budget compiled against installed game and SMAPI.'
@@ -106,6 +106,12 @@ namespace StardewValley {
 }
 namespace StardewBridge {
     using StardewValley.Minigames;
+    static class FarmRoutine { public static object Worker(Farmer me)=>new { x=1,y=2,space=3,water=4 }; }
+    static class Neighbors { public static object Read(Farmer me)=>new {available=true}; }
+    static class Depot {
+        public static object ItemView(StardewValley.Object item,int slot)=>new {slot, id=item.QualifiedItemId,
+            name=item.Name,displayName=item.DisplayName,quality=item.Quality,count=item.Stack,safe=true,stamp="bag"};
+    }
     class Booths {
         public static void ReleaseFrame(){}
         public void AfterTick(){}
@@ -116,9 +122,49 @@ namespace StardewBridge {
         public virtual object Read()=>null;
         public string Run(string op,JsonElement args){ Busy=true;return "started"; }
     }
-    class Festivals:Booths {}
+    class Shipping {
+        public static int Sold;
+        public bool Busy;
+        public object Read()=>Game1.currentLocation.NameOrUniqueName=="Bin"?new {busy=Busy,actions=new object[]{
+            new {op="ship.walk",label="walk",confirm=true,args=new{}},
+            new {op="ship.send",label="send",confirm=true,args=new{shipment=new {id="(O)24",count=3,slot=2,stamp="lot",quantity=1}}}
+        }}:null;
+        public void Stop()=>Busy=false;
+        public string Run(string op, JsonElement args){if(op=="ship.send") Sold++;else Busy=true;return "start";}
+        public string Tick() => null;
+    }
+    class BinPassage {
+        public bool Busy;
+        public object Read()=>Game1.currentLocation.NameOrUniqueName=="Bin"?new {actions=new[]{
+            new {op="passage.clear",label="open",args=new{},confirm=true}}}:null;
+        public void Stop()=>Busy=false;
+        public string Run(string op, JsonElement args){Busy=true;return "start";}
+        public string Tick() => null;
+    }
+    class Excursion:Booths {
+        public object Read(Farmer me)=>Game1.currentLocation.NameOrUniqueName=="BusStop" ?
+            new { fare=500,actions=new[]{new {op="trip.bus",label="buy ticket",args=new{stamp="offer"},confirm=true}} } : null;
+        public bool ExpectedMenu()=>Busy && Game1.activeClickableMenu is string s && s=="Bus";
+    }
+    class Festivals:Booths {
+        public System.Func<long,(string seat,Festivals controls,Farmer local)> Partner { get; init; }
+        public void RaceMenuChanged(object menu,object map){}
+        public bool ExpectedMineChange(object lastMenu)=>Busy && Game1.currentLocation.NameOrUniqueName=="MineNext" && Game1.activeClickableMenu==null;
+        public void CancelMine(string reason){}
+        public override object Read()=>Game1.currentLocation.NameOrUniqueName switch {
+            "Forest" => new { actions=new[]{new {op="festival.cast",label="one cast",args=new{},confirm=true}} },
+            "SkullCave" => new {actions=new object[]{
+                new {op="festival.enterexpedition",label="enter",confirm=true,args=new{key="private",noSupplies=false,
+                    food=new{id="(O)403",slot=2,count=3,limit=3,stamp="snack"},
+                    stairs=new{id="(BC)71",slot=3,count=12,limit=4,stamp="stack"}}},
+                new {op="festival.enterdelve",label="enter",confirm=true,args=new{key="other",noSupplies=true}} }},
+            _=>null
+        };
+    }
     class FairGames:Booths {}
     static class Admission {
+        public static bool InExitDialogue(object game)=>false;
+        public static void Replay(object game)=>throw new Exception("unexpected replay");
         public static object Read(Casino casino)=>null;
         public static string Run(Casino casino,JsonElement args)=>throw new Exception("wrong panel");
     }
@@ -174,7 +220,18 @@ namespace StardewBridge {
         public static void Run(){
             Budget.Load(new IModHelper("{}"));
             Check(Allowed(int.MaxValue),"P1 default and host name precedence");
+            Check(Budget.FairGoldLimit()==0 && Budget.FairPrizeLimit()==0,"P1 default does not fund fair stalls");
+            Budget.Load(new IModHelper("{\"FairGold\":{\"p1\":100,\"p2\":300},\"FairPrizes\":{\"p2\":600},\"StarTokens\":{\"p2\":42}}"));
+            Check(Budget.FairGoldLimit()==100 && Budget.FairPrizeLimit()==0,"unlimited general gold still respects fair limit");
             Context.IsMainPlayer=false;
+            Check(Budget.FairGoldLimit()==0 && Budget.FairPrizeLimit()==600 && Budget.WheelLimit()==42,
+                "zero general gold limit, separate fair prize and wheel limits");
+            Budget.Load(new IModHelper("{\"P2\":200,\"FairGold\":{\"p2\":300},\"FairPrizes\":{\"p2\":-1}}"));
+            Check(Budget.FairGoldLimit()==200 && Budget.FairPrizeLimit()==0 && Budget.WheelLimit()==0,
+                "fair gold capped by general gold, negative prizes blocked");
+            Budget.Load(new IModHelper("{\"P2\":-1,\"StarTokens\":{\"p2\":500}}"));
+            Check(Budget.FairGoldLimit()==0 && Budget.FairPrizeLimit()==0,"wheel cannot pay for other fair actions");
+            Budget.Load(new IModHelper("{}"));
             Check(!Allowed(1) && Allowed(0) && Allowed(-50),"P2 default and refunds");
             Game1.player.Name="Gemini";
             Check(!Allowed(1),"P3 default");
@@ -238,8 +295,20 @@ namespace StardewBridge {
             Game1.player.Name="月"; Check(Allowed(8) && !Allowed(9),"custom P2");
             Game1.player.Name="星"; Check(Allowed(9) && !Allowed(10),"custom P3");
             Game1.player.Name="青禾"; Check(Allowed(int.MaxValue),"custom P4");
+            Budget.Load(new IModHelper("{\"Names\":{\"p4\":\"青禾\"},\"P4\":150,\"FairGold\":{\"p4\":100},\"FairPrizes\":{\"p4\":800}}"));
+            Check(Budget.FairGoldLimit()==100 && Budget.FairPrizeLimit()==800,"independent P4 fair limits");
             Budget.Load(new IModHelper("{}"));
             Game1.player.Name="Codex"; Game1.activeClickableMenu=null;
+            Check(Budget.EggLimit()==0,"default zero egg authorization");
+            Check(Budget.StairLimit()==0,"stairs disabled by default");
+            Budget.Load(new IModHelper("{\"CavernStairs\":{\"p1\":7,\"p2\":14,\"p3\":-1}}"));
+            Check(Budget.StairLimit()==14,"separate per-seat stair budget");
+            Game1.player.Name="Gemini";Check(Budget.StairLimit()==0,"negative disables stairs");
+            Game1.player.Name="Codex";
+            Budget.Load(new IModHelper("{\"CalicoEggs\":{\"p1\":200,\"p2\":20,\"p3\":-1}}"));
+            Check(Budget.EggLimit()==20,"per-seat egg cost limit");
+            Game1.player.Name="Gemini"; Check(Budget.EggLimit()==0,"negative egg limit disabled");
+            Game1.player.Name="Codex";
             Game1.currentMinigame=new Slots();
             Check(Find("casino.spin")==null,"default zero casino authorization");
             Budget.Load(new IModHelper("{\"ClubCoins\":{\"p2\":110}}"));
@@ -278,11 +347,95 @@ namespace StardewBridge {
             Check(Booths.Ticks==1,"game switch");
             Send(Find("arcade.run")); Game1.activeClickableMenu=new(); Actions.Tick(false);
             Check(Booths.Ticks==1,"menu switch");
+            Game1.currentMinigame=null;Game1.activeClickableMenu=null;
+            Game1.currentLocation.NameOrUniqueName="Forest";
+            var cast=Find("festival.cast");
+            Send(cast,false);Check(Find("play.stop")==null,"personal cast needs consent");
+            Send(Find("festival.cast"));
+            Game1.activeClickableMenu=new StardewValley.Menus.BobberBar();Actions.Tick(false);
+            Check(Booths.Ticks==2 && Find("play.stop")!=null,"ordinary map to bobber bar");
+            Actions.StopAll(); Actions.Tick(false);
+            Check(Booths.Ticks==2 && Find("play.stop")==null,"F7 stops personal rod");
+            Game1.activeClickableMenu=null;
+            Send(Find("festival.cast"));Game1.currentLocation=new Location();Actions.Tick(false);
+            Check(Booths.Ticks==2 && Find("play.stop")==null,"different water cancels cast");
+            Game1.currentLocation.NameOrUniqueName="Forest";
+            Send(Find("festival.cast"));var stop=Find("play.stop");
+            Game1.currentLocation=new Location{NameOrUniqueName="MineNext"};Actions.Tick(false);
+            Check(Booths.Ticks==3 && stop==Find("play.stop"),"keep seat stop through expected floor change");
+            Send(stop,false);Actions.Tick(false);
+            Check(Booths.Ticks==3 && Find("play.stop")==null,"honor stop queued before expected change");
+            Game1.currentLocation=new Location{NameOrUniqueName="BusStop"};
+            Check(View().GetProperty("route").GetProperty("fare").GetInt32()==500,"route quoted on this screen");
+            var offer=Find("trip.bus");
+            Send(offer,false); Check(Find("play.stop")==null,"bus requires affirmative approval");
+            Send(Find("trip.bus"));
+            Game1.activeClickableMenu="Bus";Actions.Tick(false);
+            Check(Booths.Ticks==4 && Find("play.stop")!=null,"continue only in the expected ticket dialog");
+            Game1.activeClickableMenu="Shop";Actions.Tick(false);
+            Check(Booths.Ticks==4 && Find("play.stop")==null,"another menu cancels ticket input");
+            Game1.activeClickableMenu=null;
+            Send(Find("trip.bus"));Actions.StopAll();Actions.Tick(false);
+            Check(Booths.Ticks==4 && Find("play.stop")==null,"F7 cancels trip before first input");
+            Send(Find("trip.bus"));Send(Find("play.stop"),false);Actions.Tick(false);
+            Check(Booths.Ticks==4 && Find("play.stop")==null,"seat stop cancels trip");
+            Send(Find("trip.bus"));Game1.game1.IsActiveNoOverlay=false;Actions.Tick(false);
+            Game1.game1.IsActiveNoOverlay=true;Actions.Tick(false);
+            Check(Booths.Ticks==4 && Find("play.stop")==null,"trip cannot resume after focus loss");
+            Game1.currentLocation.NameOrUniqueName="Bin";
+            var ship=Find("ship.send");
+            Check(ship!=null,"shipping offer");
+            Send(ship,false);Check(Shipping.Sold==0,"shipment confirmation");
+            ship=Find("ship.send");Actions.CancelFarmInput();Send(ship);
+            Check(Shipping.Sold==0,"manual takeover invalidates pending shipment");
+            ship=Find("ship.send");Game1.game1.IsActiveNoOverlay=false;Send(ship);
+            Check(Shipping.Sold==0 && File.Request==null,"daily shipment cannot wait for game focus");
+            Game1.game1.IsActiveNoOverlay=true;
+            Send(Find("ship.walk"));
+            Check(JsonSerializer.SerializeToElement(Actions.Snapshot()).GetProperty("players").GetProperty("p2")
+                .GetProperty("shipping").GetBoolean(),"walk receipt and current busy reason are atomic");
+            Actions.Tick(false);
+            Check(Find("play.stop")!=null && Find("ship.send")==null,"can only stop while heading to bin");
+            Actions.CancelFarmInput();Actions.Tick(false);
+            Check(Find("play.stop")==null,"another seat takes over during shipping");
+            var clear=Find("passage.clear");Send(clear,false);
+            Check(Find("play.stop")==null,"clearing needs explicit consent");
+            Send(Find("passage.clear"));Actions.Tick(false);
+            Check(Find("play.stop")!=null,"clearing started");
+            Actions.StopAll();Actions.Tick(false);
+            Check(Find("play.stop")==null,"F7 interrupts clearing");
+            ship=Find("ship.send");Send(ship);Send(ship);
+            Check(Shipping.Sold==1,"one approval can only ship once");
+            Game1.currentLocation.NameOrUniqueName="SkullCave";
+            var trip=View();
+            Check(trip.GetProperty("neighbors").GetProperty("available").GetBoolean(),"neighbor snapshot available to this seat");
+            int seen=0;
+            foreach(var row in trip.GetProperty("buttons").EnumerateArray())
+            {
+                if(row.GetProperty("op").GetString()=="festival.enterexpedition")
+                {
+                    Check(!row.GetProperty("noSupplies").GetBoolean() && row.GetProperty("food").GetProperty("stamp").GetString()=="snack" &&
+                        row.GetProperty("stairs").GetProperty("limit").GetInt32()==4 && !row.TryGetProperty("args",out _) &&
+                        row.GetProperty("confirm").GetBoolean(),"public buttons include both supply descriptions but no private command args");
+                    seen++;
+                }
+                if(row.GetProperty("op").GetString()=="festival.enterdelve")
+                {
+                    Check(row.GetProperty("noSupplies").GetBoolean() && row.GetProperty("food").ValueKind==JsonValueKind.Null &&
+                        row.GetProperty("stairs").ValueKind==JsonValueKind.Null,"no-supplies compatibility");
+                    seen++;
+                }
+            }
+            Check(seen==2,"both real button shapes");
+            Game1.player.Items.Add(new StardewValley.Object{QualifiedItemId="(O)403",Name="Snack",DisplayName="Snack",Stack=2});
+            var item=JsonSerializer.SerializeToElement(Actions.Bags())[0].GetProperty("items")[0];
+            Check(item.GetProperty("id").GetString()=="(O)403" && item.GetProperty("slot").GetInt32()==0 &&
+                item.GetProperty("safe").GetBoolean() && item.GetProperty("stamp").GetString()=="bag","bag view includes identity and eligibility");
         }
     }
 }
 '@
-$suite = @($trees) + [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($fixture)
+$suite = @($trees[0..3]) + [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($fixture)
 $mock = [Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('BudgetOffline',
     [Microsoft.CodeAnalysis.SyntaxTree[]]$suite,[Microsoft.CodeAnalysis.MetadataReference[]]$refs[0..9],$options)
 $buffer = [IO.MemoryStream]::new()

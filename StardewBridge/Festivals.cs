@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Microsoft.Xna.Framework.Input;
@@ -11,9 +12,10 @@ using StardewValley.Tools;
 namespace StardewBridge;
 
 // 每席独立。展台属于团队，星星币、冰钓计数和邀舞属于当前玩家。
-internal sealed class Festivals
+internal sealed partial class Festivals
 {
-    private sealed record Choice(string Op, string Label, string Key, Func<string> Apply);
+    private sealed record Choice(string Op, string Label, string Key, Func<string> Apply,
+        string CoverSeat = null, bool NoSupplies = false, object Food = null, object Stairs = null);
     private Event current;
     private int? score;
     private string lastStatus;
@@ -22,7 +24,7 @@ internal sealed class Festivals
     private FishingRod rod;
     private BobberBar bar;
     private bool hooked;
-    public bool Busy => rod != null;
+    public bool Busy => rod != null || route != null || digging;
 
     public object Read() => Inspect(new());
 
@@ -36,11 +38,12 @@ internal sealed class Festivals
             foreach (var c in choices)
                 if (c.Op == op && c.Key == key.GetString()) return c.Apply();
         }
-        return "玩家、节庆、展品或阶段已变化，请刷新";
+        return "玩家、节庆、物品或阶段已变化，请刷新";
     }
 
     private static object Buttons(List<Choice> choices) => choices.ConvertAll(c =>
-        new { op = c.Op, label = c.Label, args = new { key = c.Key }, confirm = true });
+        new { op = c.Op, label = c.Label, args = new { key = c.Key, coverSeat = c.CoverSeat,
+            noSupplies = c.NoSupplies, food=c.Food, stairs=c.Stairs }, confirm = true });
 
     private object Inspect(List<Choice> choices)
     {
@@ -51,13 +54,32 @@ internal sealed class Festivals
         {
             Stop();
             current = e;
+            walkStatus = null;
+            openedReward = null;
+            beforeGift = null;
+            giftResult = null;
+            soupReceipt = null;
+            tokenReceipt = default;
             score = null;
             announcements.Clear();
             if (e != null) lastResult = null;
         }
         if (e == null)
+        {
+            if (InTransit)
+                return new { phase="DesertFestival", status=TripStatus(), actions=Buttons(choices) };
+            if (Game1.currentLocation?.NameOrUniqueName == "SkullCave" && !Game1.eventUp &&
+                CavernOpen(me)) return Entrance(me,choices);
+            if (exitReport != null)
+            {
+                if (Game1.currentLocation?.NameOrUniqueName == "SkullCave")
+                    return new { phase="SkullCave", status="已回到骷髅洞穴入口 · " + exitReport, actions=Buttons(choices) };
+                if (Game1.currentLocation != null && Game1.currentLocation != mine) exitReport = null;
+            }
+            if (OpenDay() is string day) return DayVisit(day, me, choices);
             return lastResult == null ? null : new { phase = "left", status = "已离场，上次读数为" + lastStatus,
                 lastResult, actions = Buttons(choices) };
+        }
         if (!e.isFestival) return null;
         string key = $"{me.UniqueMultiplayerID}:{RuntimeHelpers.GetHashCode(e)}:";
         bool free = e.playerControlSequence && me.CanMove && !me.UsingTool && !Game1.dialogueUp &&
@@ -70,11 +92,14 @@ internal sealed class Festivals
         if (festival == null) return null;
         // 上游离场会等待其他玩家，不能让整队都排在同一把控制器锁后面。
         bool contest = e.playerControlSequenceID is "eggHunt" or "iceFishing";
-        if (free && !contest && e.festivalTimer <= 0 &&
+        if (!Busy && free && !contest && e.festivalTimer <= 0 &&
             me.team.GetIncomingProposal() == null && me.team.GetOutgoingProposal() == null)
             Leave(choices, me, e, key + e.playerControlSequenceID, festival);
         if (e.isSpecificFestival("spring24")) return Dance(me, e, key, free, choices);
         if (e.isSpecificFestival("winter8")) return Ice(me, e, key, free, choices);
+        if (e.isSpecificFestival("summer11") || e.isSpecificFestival("summer28") ||
+            e.isSpecificFestival("fall27") || e.isSpecificFestival("winter25"))
+            return Gathering(me, e, festival, key + e.playerControlSequenceID + ":", choices);
         if (e.playerControlSequenceID == "eggHunt")
         {
             int remainingMs = Math.Max(0, e.festivalTimer);
@@ -123,6 +148,8 @@ internal sealed class Festivals
                         ? $"已打开邀舞询问，请 {me.Name} 亲自选择" : "未确认打开询问，请查看游戏"));
             }
         }
+        if (e.playerControlSequenceID == "flowerFestival")
+            status += AskMayor(me,e,key,choices);
         return new { status, phase, partner, actions = Buttons(choices) };
     }
 
@@ -172,6 +199,7 @@ internal sealed class Festivals
                 status += e.grangeJudged ? settled ? "" : "\n请和镇长交谈核对星星币" :
                     "\n靠近展台摆放物品，再由房主和镇长交谈开始评审";
             }
+            if (FairStalls(me,e,key,choices) is string stall) status += "\n" + stall;
         }
         return new { status, phase = "fair", count, display, held = Describe(menu?.heldItem, -1), judging,
             judged = e.grangeJudged, score, settled, tokens, actions = Buttons(choices) };
@@ -279,10 +307,26 @@ internal sealed class Festivals
         return null;
     }
 
+    private static (int x, int y, bool valid) Landing(Farmer me, bool pond)
+    {
+        // 1.6.15 的最短抛竿从站立像素算起，水平会少 8 像素。仅预检，不写入浮标位置。
+        var origin = me.StandingPixel;
+        int x = (origin.X + (me.FacingDirection switch { 1 => 120, 3 => -120, _ => 0 })) / 64;
+        int y = (origin.Y + (me.FacingDirection switch { 0 => -128, 2 => 128, _ => 0 })) / 64;
+        var map = Game1.currentLocation;
+        return (x, y, pond && map.isTileOnMap(x, y) && map.isTileFishable(x, y));
+    }
+
+    // 1.6.15 的 iceFishingWinner 先记录并列第一的玩家，再判定是否达到 5 条。奖品由游戏自己发放。
+    private static readonly FieldInfo festivalWinners = typeof(Event).GetField("festivalWinners",
+        BindingFlags.Instance | BindingFlags.NonPublic);
+
     private object Ice(Farmer me, Event e, string key, bool free, List<Choice> choices)
     {
         bool active = Fishing(e);
         if (active || score.HasValue && me.festivalScore > score.Value) score = me.festivalScore;
+        bool? won = !active && score.HasValue && festivalWinners?.GetValue(e) is HashSet<long> { Count: > 0 } winners
+            ? score >= 5 && winners.Contains(me.UniqueMultiplayerID) : null;
         if (!active && score.HasValue && Game1.activeClickableMenu is DialogueBox { isQuestion: false } box &&
             box.characterDialogue?.speaker?.Name == "Lewis")
         {
@@ -297,57 +341,131 @@ internal sealed class Festivals
         var p = me.TilePoint;
         var map = Game1.currentLocation;
         string facing = me.FacingDirection switch { 0 => "上", 1 => "右", 2 => "下", _ => "左" };
-        // 1.6.15 的最短抛竿从站立像素算起，水平会少 8 像素。仅用于预检，不写入浮标位置。
-        var origin = me.StandingPixel;
-        int x = (origin.X + (me.FacingDirection switch { 1 => 120, 3 => -120, _ => 0 })) / 64;
-        int y = (origin.Y + (me.FacingDirection switch { 0 => -128, 2 => 128, _ => 0 })) / 64;
         bool pond = active && map.canFishHere();
+        var (x, y, valid) = Landing(me, pond);
         var hole = pond ? NearestHole(map, p.X, p.Y) : null;
-        bool valid = pond && map.isTileOnMap(x, y) && map.isTileFishable(x, y);
         bool canCast = valid && free && !Busy && !me.isMoving() && me.Stamina > 1 && pole != null &&
             pole == me.CurrentTool && !pole.inUse();
         string state = gauge != null ? "控竿" : pole?.isNibbling == true ? "咬钩" :
             pole?.isFishing == true ? "等鱼" : me.UsingTool ? "用竿中" : canCast ? "可短抛" : "暂不可抛竿";
         lastStatus = active ? $"冰钓 · 尚余 {(remaining + 999) / 1000} 秒，本席 {score} 条，{state}" :
             score.HasValue ? $"冰钓计时结束 · 本席 {score} 条，请核对颁奖对话" : "冰雪节 · 等待冰钓比赛开始";
-        lastResult = new { score, announcement };
+        lastResult = new { score, announcement, won };
+        if (won.HasValue) lastStatus += won.Value ? "，本席获胜" : "，本席未获胜";
         if (announcement != null) lastStatus += "\n" + announcement;
         string status = lastStatus;
         if (active)
             status += $"\n当前 ({p.X}, {p.Y}) 朝{facing}，短抛落点 ({x}, {y})" + (valid ? " 可钓" :
                 hole is { } h ? $" 不可钓，最近冰洞 ({h.x}, {h.y})，请相距两格并正对它" : "，12 步内未发现可钓冰洞");
-        if (active && !Busy && pole != null && pole == me.CurrentTool && !Game1.IsFading())
+        if (active) OfferRod(me, pole, key + score + ":", canCast, x, y, choices);
+        else if (!score.HasValue && e.playerControlSequenceID == "iceFestival")
+            status += AskMayor(me,e,key,choices);
+        else if (score.HasValue && !Busy && !me.UsingTool && !Game1.IsFading() && !Game1.IsChatting &&
+            Game1.textEntry == null && map.afterQuestion == null &&
+            me.team.GetIncomingProposal() == null && me.team.GetOutgoingProposal() == null)
         {
-            key += $"{RuntimeHelpers.GetHashCode(pole)}:{p.X}:{p.Y}:{me.FacingDirection}:{x}:{y}:{score}";
-            if (canCast)
-                choices.Add(new("festival.cast", $"向 ({x}, {y}) 短抛一次、提竿并协助控竿（最多 35 秒）", key, () =>
-                {
-                    if (!e.canPlayerUseTool()) return "现在不能抛竿";
-                    me.BeginUsingTool();
-                    rod = pole;
-                    return "已请求短抛一次，鱼获以比赛计数为准";
-                }));
-            else if (me.UsingTool && (gauge is { fadeOut: false, handledFishResult: false } ||
-                (Game1.activeClickableMenu == null && pole.isFishing && !pole.hit && !pole.pullingOutOfWater)))
-                choices.Add(new("festival.reel", "协助本竿提钩和控竿（最多 35 秒）", key, () =>
-                {
-                    rod = pole;
-                    bar = gauge;
-                    return "只协助当前一竿";
-                }));
+            if (Game1.activeClickableMenu is DialogueBox line && line.characterDialogue?.speaker?.Name == "Lewis")
+                OfferPage(line,key,choices);
+            // AwardFestivalPrize 只在首胜时给当前事件绑定一个必领奖菜单，往后由游戏直接发奖券。
+            if (won == true && me.mailReceived.Contains("Ice Festival") &&
+                Game1.activeClickableMenu is ItemGrabMenu {source:0,essential:true} menu &&
+                menu.context == e && menu.inventory?.actualInventory == me.Items)
+                status += "\n冰钓领奖" + IcePrizes(menu, key, choices);
         }
-        return new { status, phase, remainingMs = remaining, score, announcement, busy = Busy,
+        return new { status, phase, remainingMs = remaining, score, announcement, won, busy = Busy,
             position = new { x = p.X, y = p.Y, facing }, landing = new { x, y, valid }, canCast,
             nearestHole = hole is { } tile ? new { tile.x, tile.y } : null,
             progress = gauge?.distanceFromCatching, actions = Buttons(choices) };
     }
 
+    private static string IcePrizes(ItemGrabMenu menu, string key, List<Choice> choices)
+    {
+        var grid = menu.ItemsToGrabMenu;
+        if (grid?.actualInventory == null) return "，请在游戏里核对奖品";
+        foreach (var item in grid.actualInventory)
+            if (item != null) return PrizeSlots(menu, key, true, choices);
+
+        // 只让原版 OK 处理收尾。直接关菜单会错过冰钓颁奖的下一段剧情。
+        const string check = "，奖品栏已空，请在游戏里核对后点确定";
+        if (menu.GetType() != typeof(ItemGrabMenu) || menu.GetChildMenu() != null || menu.heldItem != null ||
+            menu.shippingBin || menu.reverseGrab || !menu.showReceivingMenu || menu.destroyItemOnClick ||
+            menu.behaviorFunction != null || menu.behaviorOnItemGrab != null || !Booths.CanMoveInput() ||
+            !menu.readyToClose() || menu.okButton is not { visible:true } ok) return check;
+        var p = ok.bounds.Center;
+        if (!ok.containsPoint(p.X,p.Y) || grid.getInventoryPositionOfClick(p.X,p.Y) >= 0 ||
+            menu.inventory.getInventoryPositionOfClick(p.X,p.Y) >= 0) return check;
+        choices.Add(new("festival.finishPrize", "确认冰钓奖品已领完，点确定继续剧情",
+            key + $"{RuntimeHelpers.GetHashCode(menu)}:{RuntimeHelpers.GetHashCode(ok)}:{p.X}:{p.Y}", () =>
+            {
+                menu.receiveLeftClick(p.X, p.Y);
+                return Game1.activeClickableMenu == menu ? "请核对冰钓领奖菜单" : "已点确定，请核对后续剧情";
+            }));
+        return "，奖品栏已空，确认后继续剧情";
+    }
+
+    private GameLocation water;
+    private string fishingDay;
+    private string collection;
+
+    private static string CatchKey(FishingRod pole) => pole.fishCaught && pole.whichFish != null
+        ? $"{pole.whichFish.QualifiedItemId}:{pole.fishQuality}:{pole.numberOfFishCaught}" : null;
+
+    private void OfferRod(Farmer me, FishingRod pole, string key, bool canCast, int x, int y,
+        List<Choice> choices, string day = null)
+    {
+        if (Busy || pole == null || pole != me.CurrentTool || !Booths.CanMoveInput()) return;
+        var gauge = Game1.activeClickableMenu as BobberBar;
+        var p = me.TilePoint;
+        key += $"{RuntimeHelpers.GetHashCode(pole)}:{p.X}:{p.Y}:{me.FacingDirection}:{x}:{y}";
+        void Start()
+        {
+            rod = pole;
+            bar = gauge;
+            water = Game1.currentLocation;
+            fishingDay = day;
+        }
+        string cost = day == null ? "" : "，会消耗体力及所装鱼饵或钓具耐久";
+        if (day != null && me.UsingTool && Game1.activeClickableMenu == null && CatchKey(pole) is string fish)
+            choices.Add(new("festival.collect", $"收取本竿渔获 {pole.whichFish.GetParsedData()?.DisplayName ?? pole.whichFish.QualifiedItemId} ×{Math.Max(1,pole.numberOfFishCaught)}，以背包为准",
+                key + ":" + fish, () =>
+                {
+                    Start();
+                    collection = fish;
+                    return "已请求收取本竿渔获，请核对背包和奖励菜单";
+                }));
+        else if (canCast)
+            choices.Add(new("festival.cast", $"向 ({x}, {y}) 短抛一次、提竿并协助控竿（最多 35 秒{cost}）", key, () =>
+            {
+                if (current != null && !current.canPlayerUseTool()) return "现在不能抛竿";
+                me.BeginUsingTool();
+                Start();
+                return "已请求短抛一次，鱼获以游戏结算为准";
+            }));
+        else if (me.UsingTool && (gauge is { fadeOut: false, handledFishResult: false } ||
+            (Game1.activeClickableMenu == null && pole.isFishing && !pole.hit && !pole.pullingOutOfWater)))
+            choices.Add(new("festival.reel", $"协助本竿提钩和控竿（最多 35 秒{cost}）", key, () =>
+            {
+                Start();
+                return "只协助当前一竿";
+            }));
+    }
+
     public void Tick()
     {
         var me = Game1.player;
-        if (!Busy || Game1.CurrentEvent != current || !Fishing(current) || Game1.currentMinigame != null ||
-            !me.UsingTool || me.TemporaryItem != rod || Game1.IsFading())
+        if (digging) { MineTick(me); return; }
+        if (route != null) { Walk(me); return; }
+        if (!Busy || Game1.CurrentEvent != current || Game1.currentLocation != water || Game1.currentMinigame != null ||
+            !me.UsingTool || me.CurrentTool != rod || !Booths.CanMoveInput() ||
+            (fishingDay == null ? current == null || !Fishing(current) || me.TemporaryItem != rod :
+                me.TemporaryItem != null || OpenDay() != fishingDay || !CanFish(water)))
         { Stop(); return; }
+        if (collection != null)
+        {
+            if (Game1.activeClickableMenu == null && CatchKey(rod) == collection) Booths.HoldLeft();
+            Stop();
+            return;
+        }
         if (Game1.activeClickableMenu is BobberBar gauge)
         {
             bar ??= gauge;
@@ -367,8 +485,18 @@ internal sealed class Festivals
 
     public void Stop()
     {
+        digging = false;
+        trip = null;
+        miningPick = null;
+        stone = null;
+        route = null;
+        maze = null;
+        targetChest = null;
         rod = null;
         bar = null;
         hooked = false;
+        water = null;
+        fishingDay = null;
+        collection = null;
     }
 }

@@ -13,19 +13,41 @@ public sealed class ModEntry : Mod
     private string potResult;
     private readonly List<PotOrder> orders = new();
     private BaitChest chest;
+    private Depot depot;
     private bool paused;
+    private bool hadFocus;
     private int keep = 2;
+    // 跨日保留本次联机的派工标记。撤销、暂停、回标题后，旧控制器不能续派。
+    private string routineId = Guid.NewGuid().ToString("N");
+    private readonly Dictionary<string,int> takeovers = new();
+    private object farmWork;
+    private long workUpdated;
 
     public override void Entry(IModHelper helper)
     {
         Budget.Load(helper);
         server.Start(8771);
-        helper.Events.GameLoop.UpdateTicking += (_, _) => Actions.Tick(paused);
+        helper.Events.GameLoop.UpdateTicking += (_, _) =>
+        {
+            if (Context.IsWorldReady && Context.IsMainPlayer)
+            {
+                if (depot!=null && !depot.Valid()) depot=null;
+                // 助手走一段路可能耗时几十秒。即使控制器回来查询时已重新聚焦，也要撤掉此前的派单。
+                bool active = Game1.game1.IsActiveNoOverlay;
+                if (hadFocus && !active)
+                {
+                    routineId = Guid.NewGuid().ToString("N");
+                    Actions.CancelFarmInput(manual:false);
+                }
+                hadFocus = active;
+            }
+            Actions.Tick(paused);
+        };
         helper.Events.GameLoop.UpdateTicked += (_, e) =>
         {
             Actions.AfterTick();
             if (!Context.IsWorldReady || e.Ticks % 15 != 0 || e.Ticks % 60 == 0 || !Actions.Fast) return;
-            if (Game1.currentMinigame != null || Game1.CurrentEvent?.isFestival == true) Actions.Update(paused);
+            if (Game1.currentMinigame != null || Game1.CurrentEvent?.isFestival == true || Actions.LocalBusy) Actions.Update(paused);
             if (Context.IsMainPlayer) Publish();
         };
         helper.Events.GameLoop.OneSecondUpdateTicked += (_, _) =>
@@ -37,6 +59,12 @@ public sealed class ModEntry : Mod
         };
         helper.Events.Input.ButtonPressed += (_, e) =>
         {
+            if (Context.IsWorldReady && !Context.IsMainPlayer && Seats.Current() is string seat)
+            {
+                takeovers[seat] = takeovers.GetValueOrDefault(seat) + 1;
+                Actions.CancelFarmInput();
+                return;
+            }
             if ((e.Button != SButton.F6 && e.Button != SButton.F7 && e.Button != SButton.F5 && e.Button != SButton.F9)
                 || !Context.IsWorldReady || !Context.IsMainPlayer || !Game1.player.IsLocalPlayer)
                 return;
@@ -47,18 +75,40 @@ public sealed class ModEntry : Mod
             if (alt && (ctrl || (e.Button != SButton.F5 && !(e.Button == SButton.F6 && shift)))) return;
             if (e.Button == SButton.F7 && !shift && !ctrl)
             {
+                routineId = Guid.NewGuid().ToString("N");
+                depot = null;
                 Actions.StopAll();
                 ClearOrders();
                 Publish();
-                Game1.showGlobalMessage("已撤销求助并停止小游戏输入");
+                Game1.showGlobalMessage("已撤销求助、派单和物资箱授权，停止小游戏输入");
                 return;
             }
             if (e.Button == SButton.F9 && shift && ctrl)
             {
                 paused = !paused;
+                routineId = Guid.NewGuid().ToString("N");
                 Actions.StopAll();
                 foreach (var item in orders) item.Paused = paused;
                 Game1.showGlobalMessage(paused ? "已暂停派单" : "已恢复派单");
+                Publish();
+                return;
+            }
+            // F8 留给 StardewMCP。再次按同一组合可从任何地点撤回，不依赖当前光标。
+            if (e.Button == SButton.F6 && shift && ctrl)
+            {
+                if (depot != null)
+                {
+                    depot = null;
+                    Game1.showGlobalMessage("已解除农场物资箱授权");
+                }
+                else
+                {
+                    if (paused || !Context.IsPlayerFree) return;
+                    var cursor = e.Cursor.Tile;
+                    depot = Depot.Select((int)Math.Floor(cursor.X),(int)Math.Floor(cursor.Y));
+                    Game1.showGlobalMessage(depot == null ? "请面向或指向身边空闲的农场普通箱" :
+                        $"已授权助手存取物资箱 {depot.Where}，再按 Ctrl+Shift+F6 撤销");
+                }
                 Publish();
                 return;
             }
@@ -156,6 +206,7 @@ public sealed class ModEntry : Mod
         {
             if (!Context.IsMainPlayer) return;
             Actions.BeginDay();
+            farmWork = null;
             var daily = new List<PotOrder>();
             foreach (var order in orders)
                 if (order.NextDay() is { } next) { next.Paused = paused; daily.Add(next); }
@@ -169,8 +220,13 @@ public sealed class ModEntry : Mod
         {
             ClearOrders();
             Actions.Reset();
+            routineId = Guid.NewGuid().ToString("N");
+            farmWork = null;
+            takeovers.Clear();
+            hadFocus = false;
             chest?.Revoke();
             chest = null;
+            depot = null;
             paused = false;
             keep = 2;
             potResult = null;
@@ -243,6 +299,12 @@ public sealed class ModEntry : Mod
         {
             pots = CrabPots.Read();
             preview = FarmPreview.Read();
+            long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+            if (farmWork == null || now - workUpdated >= 900 || now < workUpdated)
+            {
+                farmWork = FarmRoutine.Read();
+                workUpdated = now;
+            }
         }
         finally
         {
@@ -250,7 +312,8 @@ public sealed class ModEntry : Mod
             server.Publish(new
             {
                 save = Constants.SaveFolderName, time = Game1.timeOfDay, host = Position(), help,
-                bags=Actions.Bags(), control=Actions.Snapshot(),
+                bags=Actions.Bags(), control=Actions.Snapshot(), depot=depot?.Read(),
+                routine=new { id=routineId, updated=workUpdated, farm=farmWork, manual=new Dictionary<string,int>(takeovers) },
                 pots, preview, potResult, potReceipt = orders.Count == 0 ? null : orders[^1].Receipt,
                 orders = orders.ConvertAll(o => o.Snapshot()), paused, baitChest = chest?.Read(), keep
             });

@@ -46,7 +46,7 @@ internal sealed class Casino
             last = $"已离开原局，未核实结算。原余额 {before}，当前 {coins} 齐币";
             round = null;
         }
-        if (game is not (Slots or CalicoJack) || Game1.activeClickableMenu != null)
+        if (game is not (Slots or CalicoJack) || Game1.activeClickableMenu != null && !Admission.InExitDialogue(game))
             return last == null || game != null ? null : new { last, coins, spent, remaining, limit, actions = Array.Empty<object>() };
         string phase, status;
         int bet;
@@ -147,6 +147,7 @@ internal sealed class Casino
         if (op == "casino.again" && Game1.currentMinigame is CalicoJack next && next != game &&
             Field<int>(next, "currentBet") == stake)
         {
+            Admission.Replay(game);
             round = next;
             return $"已开新局，赌注 {stake} 齐币";
         }

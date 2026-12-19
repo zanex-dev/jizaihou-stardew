@@ -24,7 +24,7 @@ internal sealed class FairGames
     public void Tick()
     {
         if (hammer != Game1.activeClickableMenu || Field(hammer,"clicked") is not false ||
-            Game1.IsChatting || Game1.IsFading() || Game1.CurrentEvent?.playerControlSequenceID != "fair")
+            !Booths.CanMoveInput() || Game1.CurrentEvent?.playerControlSequenceID != "fair")
         {
             Stop();
             return;
@@ -49,7 +49,7 @@ internal sealed class FairGames
         if (menu is StrengthGame m && Field(m, "power") is float power && Field(m, "clicked") is bool clicked)
         {
             status = $"力量测试 · 力量 {power:0} · 星星币 {tokens}";
-            if (!clicked && !Busy)
+            if (!clicked && !Busy && Booths.CanMoveInput())
                 choices.Add(new("fair.swing","下次力量条到顶时挥锤一次", "swing", () => hammer=m));
         }
         else if (menu is DialogueBox {isQuestion:true, characterDialogue:null} b &&

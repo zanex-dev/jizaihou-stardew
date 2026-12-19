@@ -15,17 +15,21 @@ internal static class Actions
     private sealed class Screen
     {
         private object menu, game, festival, map;
+        public Farmer Actor;
         public long Farmer;
         public int Id;
         public Dictionary<string, string> Tokens = new();
         public object Receipt;
         public object View;
         public readonly Arcade Arcade = new();
+        public readonly Shipping Shipping = new();
+        public readonly BinPassage Passage = new();
+        public readonly Excursion Trip = new();
         public readonly Booths Booth = new();
-        public readonly Festivals Festival = new();
+        public readonly Festivals Festival = new() { Partner=MinePartner };
         public readonly Casino Casino = new();
         public readonly FairGames Fair = new();
-        public bool Busy => Arcade.Busy || Booth.Busy || Festival.Busy || Fair.Busy;
+        public bool Busy => Shipping.Busy || Passage.Busy || Trip.Busy || Arcade.Busy || Booth.Busy || Festival.Busy || Fair.Busy;
         public bool Fast => game != null || Busy || festival is Event { isFestival:true };
         public long Deadline;
         public string Note;
@@ -36,11 +40,16 @@ internal static class Actions
             var next = Game1.activeClickableMenu;
             if (game == Game1.currentMinigame && festival == Game1.CurrentEvent && map == Game1.currentLocation && menu == next)
                 return;
-            bool bar = game is FishingGame || Festival.Busy && Game1.CurrentEvent?.playerControlSequenceID == "iceFishing";
-            if (Busy && !(bar && (menu == null || menu is BobberBar) && (next == null || next is BobberBar) &&
+            if (!Passage.Busy) Passage.Stop();
+            Festival.RaceMenuChanged(menu,map);
+            bool bar = game is FishingGame || Festival.Busy;
+            bool mineChange = game == null && Game1.currentMinigame == null && festival == null &&
+                Game1.CurrentEvent == null && Festival.ExpectedMineChange(menu);
+            if (Busy && !mineChange && !Trip.ExpectedMenu() && !(bar && (menu == null || menu is BobberBar) && (next == null || next is BobberBar) &&
                 game == Game1.currentMinigame && festival == Game1.CurrentEvent && map == Game1.currentLocation))
                 Stop("场景已变化，已停止输入");
-            Tokens.Clear();
+            // 已确认的换层或离矿问答期间，唯一有效的按钮仍是停止本席。
+            if (!mineChange) Tokens.Clear();
             game = Game1.currentMinigame;
             festival = Game1.CurrentEvent;
             map = Game1.currentLocation;
@@ -51,10 +60,15 @@ internal static class Actions
         {
             Cancelled = false;
             Tokens.Clear();
-            if (!Busy) return;
+            if (!Busy) { Passage.Stop(); return; }
+            Shipping.Stop();
+            Passage.Stop();
             Note = message;
+            Trip.Stop();
             Arcade.Stop();
             Booth.Stop();
+            if (Context.IsWorldReady && Id == Context.ScreenId && Farmer == Game1.player.UniqueMultiplayerID)
+                Festival.CancelMine(message);
             Festival.Stop();
             Fair.Stop();
         }
@@ -68,9 +82,17 @@ internal static class Actions
             }
             Note = null;
             Deadline = Environment.TickCount64 + (Game1.currentMinigame is FishingGame ||
-                Game1.CurrentEvent?.playerControlSequenceID == "iceFishing" ? 35000 : 12000);
+                op is "festival.cast" or "festival.reel" ? 35000 :
+                op == "arcade.challenge" ? 1800000 :
+                op is "festival.walk" or "ship.walk" or "passage.clear" ? 90000 : op == "festival.explore" ? 60000 :
+                op is "festival.expedition" or "festival.enterexpedition" ? 480000 :
+                op is "festival.delve" or "festival.enterdelve" ? 120000 : op == "festival.cover" ? 45000 :
+                op is "festival.guard" or "festival.enterguard" or "festival.retreat" ? 30000 : 12000);
             return op.Split('.')[0] switch
             {
+                "ship" => Shipping.Run(op,args),
+                "passage" => Passage.Run(op,args),
+                "trip" => Trip.Run(op,args),
                 "arcade" => Arcade.Run(op,args),
                 "festival" => Festival.Run(op,args),
                 "booth" => Booth.Run(op,args),
@@ -87,6 +109,23 @@ internal static class Actions
 
     private static bool Focused => Game1.game1.IsActiveNoOverlay && !Game1.paused && !Game1.HostPaused;
 
+    private static (string seat, Festivals controls, Farmer local) MinePartner(long farmer)
+    {
+        foreach (var (seat,screen) in screens)
+            if (screen.Farmer == farmer && !screen.Cancelled) return (seat,screen.Festival,screen.Actor);
+        return default;
+    }
+
+    public static bool LocalBusy
+    {
+        get
+        {
+            foreach (var screen in screens.Values)
+                if (screen.Id == Context.ScreenId && screen.Busy) return true;
+            return false;
+        }
+    }
+
     public static bool Fast
     {
         get
@@ -97,6 +136,18 @@ internal static class Actions
         }
     }
 
+    // 已经写入文件但未消费的出货请求，不能在接管或重新聚焦后生效。
+    public static void CancelFarmInput(bool manual=true)
+    {
+        foreach (var screen in screens.Values)
+        {
+            foreach (var key in new List<string>(screen.Tokens.Keys))
+                if (key.StartsWith("ship:") || manual && key.StartsWith("passage:")) screen.Tokens.Remove(key);
+            if (screen.Shipping.Busy || screen.Passage.Busy) screen.Cancelled = true;
+            else if (manual) screen.Passage.Stop();
+        }
+    }
+
     // F7 从主屏发出。只在各屏自己的更新中松开输入。
     public static void StopAll()
     {
@@ -104,6 +155,7 @@ internal static class Actions
         {
             screen.Tokens.Clear();
             screen.Cancelled = screen.Busy;
+            if (!screen.Passage.Busy) screen.Passage.Stop();
         }
     }
 
@@ -126,7 +178,10 @@ internal static class Actions
             }
             try
             {
-                if (s.Arcade.Busy) s.Arcade.Tick();
+                if (s.Shipping.Busy) s.Note = s.Shipping.Tick();
+                else if (s.Passage.Busy) s.Note = s.Passage.Tick();
+                else if (s.Trip.Busy) s.Trip.Tick();
+                else if (s.Arcade.Busy) s.Arcade.Tick();
                 else if (s.Booth.Busy) s.Booth.Tick();
                 else if (s.Fair.Busy) s.Fair.Tick();
                 else s.Festival.Tick();
@@ -169,8 +224,7 @@ internal static class Actions
             var items = new List<object>();
             for (int slot = 0; slot < f.Items.Count; slot++)
                 if (f.Items[slot] is StardewValley.Object o)
-                    items.Add(new {slot, id=o.QualifiedItemId, name=o.Name, displayName=o.DisplayName,
-                                   quality=o.Quality, count=o.Stack});
+                    items.Add(Depot.ItemView(o,slot));
             bags.Add(new {name=f.Name, items});
         }
         return bags;
@@ -192,8 +246,8 @@ internal static class Actions
         string seat = Seats.Current();
         if (seat == null) return;
         Delivery.Tick();
-        if (!screens.TryGetValue(seat, out var screen) || screen.Farmer != Game1.player.UniqueMultiplayerID)
-            screens[seat] = screen = new Screen { Farmer=Game1.player.UniqueMultiplayerID, Id=Context.ScreenId };
+        if (!screens.TryGetValue(seat, out var screen) || screen.Farmer != Game1.player.UniqueMultiplayerID || screen.Actor != Game1.player)
+            screens[seat] = screen = new Screen { Farmer=Game1.player.UniqueMultiplayerID, Actor=Game1.player, Id=Context.ScreenId };
         if (screen.Id != Context.ScreenId)
         {
             screen.Stop("分屏已变化");
@@ -202,7 +256,11 @@ internal static class Actions
         screen.Sync();
         var mini = Game1.currentMinigame;
         bool normal = mini == null && Game1.CurrentEvent?.isFestival != true;
+        var route=seat=="p1" ? null : screen.Trip.Read(Game1.player);
         var panels = JsonSerializer.SerializeToElement(new {
+            trip=route,
+            ship=normal && seat!="p1" ? screen.Shipping.Read() : null,
+            passage=normal && seat!="p1" ? screen.Passage.Read() : null,
             build=normal ? Construction.Read() : null, house=normal ? House.Read() : null,
             delivery=normal ? Delivery.Read() : null, craft=normal ? Workshop.Read() : null,
             social=normal ? Social.Read() : null, festival=screen.Festival.Read(), arcade=screen.Arcade.Read(),
@@ -221,10 +279,17 @@ internal static class Actions
             foreach (var row in offered.EnumerateArray())
             {
                 var raw = row.GetRawText();
+                var group = row.GetProperty("op").GetString().Split('.')[0];
+                if (group is "ship" or "passage") raw = group + ":" + raw;
                 if (!screen.Tokens.TryGetValue(raw, out var id)) id = Key();
                 next[raw] = id;
                 choices[id] = row;
+                bool hasArgs=row.TryGetProperty("args",out var data) && data.ValueKind==JsonValueKind.Object;
                 buttons.Add(new { id, op=row.GetProperty("op"), label=row.GetProperty("label"),
+                                  noSupplies=hasArgs && data.TryGetProperty("noSupplies",out var safe) && safe.ValueKind==JsonValueKind.True,
+                                  food=hasArgs && data.TryGetProperty("food",out var food) ? food : (JsonElement?)null,
+                                  shipment=hasArgs && data.TryGetProperty("shipment",out var shipment) ? shipment : (JsonElement?)null,
+                                  stairs=hasArgs && data.TryGetProperty("stairs",out var stairs) ? stairs : (JsonElement?)null,
                                   confirm=row.TryGetProperty("confirm",out var ask) && ask.GetBoolean() });
             }
         }
@@ -252,12 +317,12 @@ internal static class Actions
                     var op = row.GetProperty("op").GetString();
                     var args = row.GetProperty("args");
                     // 点击派单台本身会失焦。仅允许尚未起动的一次选择等玩家切回，在原有效期内每次重验。
-                    if (!Focused && op.Split('.')[0] is "arcade" or "casino" or "booth" or "festival" or "entry" or "fair")
+                    if (!Focused && op.Split('.')[0] is "passage" or "trip" or "arcade" or "casino" or "booth" or "festival" or "entry" or "fair")
                     {
                         waiting = true;
                         return;
                     }
-                    result = op.Split('.')[0] switch
+                    result = !Focused && op.StartsWith("ship.") ? "游戏已失焦，未出货" : op.Split('.')[0] switch
                     {
                         "build" => Construction.Run(op,args),
                         "house" => House.Run(op,args),
@@ -286,7 +351,9 @@ internal static class Actions
             }
         }
         screen.View = new {name=Game1.player.Name, map=Game1.currentLocation?.NameOrUniqueName,
-            minigame=mini?.GetType().Name, focused=Focused, busy=screen.Busy, stopped=screen.Note,
+            route, worker=seat == "p1" ? null : FarmRoutine.Worker(Game1.player),
+            neighbors=seat == "p1" ? null : Neighbors.Read(Game1.player),
+            minigame=mini?.GetType().Name, focused=Focused, busy=screen.Busy, shipping=screen.Shipping.Busy, stopped=screen.Note,
             festival=Game1.CurrentEvent is { isFestival:true } e ? new { e.id, control=e.playerControlSequenceID, free=e.playerControlSequence } : null,
             menu=Game1.activeClickableMenu?.GetType().Name, panels, buttons, receipt=screen.Receipt };
     }

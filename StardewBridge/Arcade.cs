@@ -11,48 +11,65 @@ using Gun = StardewValley.Minigames.AbigailGame;
 
 namespace StardewBridge;
 
-internal sealed class Arcade
+internal sealed partial class Arcade
 {
     private sealed record Choice(string Op, string Label, string Key, Func<string> Run);
     private readonly List<Choice> choices = new();
     private IMinigame target;
     private Func<Keys[]> nextKeys;
     private PropertyInfo keyboard;
-    private InputState injected;
+    private InputState injected, owner;
     private KeyboardState before, pressed;
     private string stage;
     private int remaining;
+    private bool challenge;
+    private const int ChallengeFrames = 108000;
 
     public bool Busy => remaining > 0;
 
     // 两台机器在 tick 内轮询本席按键。只在这一帧的 UpdateTicking 到 UpdateTicked 之间按住。
-    private string Hold(int frames, Func<Keys[]> keys)
+    private string Hold(int frames, Func<Keys[]> keys, bool wholeGame = false)
     {
         keyboard = Game1.input.GetType().GetProperty("KeyboardState");
         if (keyboard?.CanWrite != true || keyboard.PropertyType != typeof(KeyboardState))
             return "当前输入接口不支持本席逐帧按键，请在游戏内操作";
         target = Game1.currentMinigame;
+        owner = Game1.input;
+        challenge = wholeGame;
         stage = Stage(target);
         nextKeys = keys;
         remaining = frames;
         return $"已安排本席输入，最多 {frames} 帧，请核对游戏读数";
     }
 
+    private static bool ManualInput()
+    {
+        var input = Game1.input;
+        var pad = input.GetGamePadState();
+        var mouse = input.GetMouseState();
+        return input.GetKeyboardState().GetPressedKeyCount() != 0 ||
+            mouse.LeftButton == ButtonState.Pressed || mouse.RightButton == ButtonState.Pressed ||
+            pad.ThumbSticks.Left.LengthSquared() > 0.04f || pad.ThumbSticks.Right.LengthSquared() > 0.04f ||
+            pad.Buttons != default || pad.DPad != default || pad.Triggers.Left > 0.2f || pad.Triggers.Right > 0.2f;
+    }
+
     public void Tick()
     {
         if (!Busy) return;
         var input = Game1.input;
-        var pad = input.GetGamePadState();
-        if (Game1.currentMinigame != target || Game1.activeClickableMenu != null ||
-            Game1.IsChatting || Game1.textEntry != null || Stage(target) != stage ||
-            input.GetKeyboardState().GetPressedKeyCount() != 0 || input.GetMouseState().LeftButton == ButtonState.Pressed ||
-            pad.ThumbSticks.Left.LengthSquared() > 0.04f || pad.ThumbSticks.Right.LengthSquared() > 0.04f ||
-            pad.Buttons != default || pad.DPad != default || pad.Triggers.Left > 0.2f || pad.Triggers.Right > 0.2f)
+        if (input != owner || Game1.currentMinigame != target ||
+            Game1.activeClickableMenu != null && !Admission.InExitDialogue(target) ||
+            Game1.IsChatting || Game1.textEntry != null || (challenge ? Game1.eventUp : Stage(target) != stage) || ManualInput())
         {
             Stop();
             return;
         }
         var keys = nextKeys();
+        if (keys == null)
+        {
+            Stop();
+            return;
+        }
         if (keys.Length > 0)
         {
             before = input.GetKeyboardState();
@@ -76,6 +93,8 @@ internal sealed class Arcade
     public void Stop()
     {
         remaining = 0;
+        owner = null;
+        challenge = false;
         target = null;
         nextKeys = null;
     }
@@ -91,6 +110,8 @@ internal sealed class Arcade
     public string Run(string op, JsonElement args)
     {
         Read();
+        // 赛车原版先查手柄 Back 再查 P。本人已在操作时，发送暂停键也可能直接退出。
+        if (ManualInput()) return "本席正在手动操作，未发送街机输入";
         if (args.ValueKind == JsonValueKind.Object && args.TryGetProperty("key", out var k) &&
             k.ValueKind == JsonValueKind.String && choices.Find(c => c.Op == op && c.Key == k.GetString()) is { } choice)
             return choice.Run();
@@ -102,8 +123,8 @@ internal sealed class Arcade
         choices.Clear();
         if (Game1.IsChatting || Game1.textEntry != null) return null;
         if (Game1.currentMinigame == null) return ModeMenu();
-        if (Game1.activeClickableMenu != null) return null;
         var game = Game1.currentMinigame;
+        if (Game1.activeClickableMenu != null && !Admission.InExitDialogue(game)) return null;
         var phase = Stage(game);
         var key = $"{RuntimeHelpers.GetHashCode(game)}:{phase}";
         if (game is Gun gun) return Prairie(gun, phase, key + $":{Gun.whichWave}:{gun.lives}");
@@ -116,6 +137,7 @@ internal sealed class Arcade
         if (Game1.activeClickableMenu is not DialogueBox box || !box.isQuestion || box.characterDialogue != null ||
             box.GetChildMenu() != null ||
             box.transitioning || box.safetyTimer > 0 || box.responses?.Length != 3 || box.responseCC?.Count != 3 ||
+            box.characterIndexInDialogue < box.getCurrentString().Length - 1 ||
             Game1.eventUp || Game1.currentLocation?.afterQuestion != null) return null;
         var question = Game1.currentLocation?.lastQuestionKey;
         bool kart = question == "MinecartGame";
@@ -133,6 +155,7 @@ internal sealed class Arcade
                 box.performHoverAction(point.X, point.Y);
                 if (box.selectedResponse != index) return "没有选中指定模式，请在游戏内确认";
                 box.receiveLeftClick(point.X, point.Y);
+                if (kart ? Game1.currentMinigame is MineCart : Game1.currentMinigame is Gun) Admission.Remember(box);
                 return "已点击「" + row.responseText + "」，请核对街机画面";
             });
         }
@@ -172,6 +195,10 @@ internal sealed class Arcade
 
     private object Prairie(Gun gun, string phase, string key)
     {
+        if (!Game1.eventUp && !Gun.playingWithAbigail && gun.gamerestartTimer <= 0 &&
+            gun.lives >= 0 && phase is not ("结束中" or "本局结束") && Gun.map is { Length: 256 })
+            Offer("challenge", "整局挑战 · 自动移动射击、用局内道具和街机币升级，最多 30 分钟，结束不重开",
+                key + ":" + gun.whichRound, () => StartPrairie(gun));
         if (phase == "作战中")
         {
             foreach (var n in new[] { 120, 480 })
@@ -212,7 +239,7 @@ internal sealed class Arcade
             Offer("exit", "退出草原之王", key, () => Hold(1, () => new[] { Keys.Escape }));
         return new
         {
-            status = $"草原之王 · {phase} · 第 {Gun.whichWave + 1} 波 · 余命 {gun.lives} · 街机币 {gun.coins}",
+            status = $"草原之王 · {(challenge && Gun.shopping ? "商店升级" : phase)} · 第 {Gun.whichWave + 1} 波 · 余命 {gun.lives} · 街机币 {gun.coins}" + ChallengeStatus(),
             phase, wave = Gun.whichWave, waveMs = Gun.waveTimer, gun.lives, gun.coins, gun.score,
             x = gun.playerPosition.X, y = gun.playerPosition.Y, enemies = Gun.monsters.Count,
             bullets = gun.bullets?.Count, powerup = gun.heldItem?.which, remaining, actions = Rows()
@@ -242,8 +269,16 @@ internal sealed class Arcade
         var player = Field(cart, "player") as MineCart.MineCartCharacter;
         var score = Field(cart, "score");
         var lives = Field(cart, "livesLeft");
+        var levels = Field(cart, "levelsBeat");
+        var theme = Field(cart, "currentTheme");
         var mode = Field(cart, "gameMode") switch { MineCart.infiniteMode => "无尽", MineCart.progressMode => "闯关", _ => "未知模式" };
-        key += $":{mode}:{Field(cart, "currentTheme")}:{lives}";
+        var progress = mode == "闯关" && theme is int t && t >= 0 ? $" · 已过 {levels} 关 · 余命 {lives}" : "";
+        key += $":{mode}:{theme}:{lives}";
+        if (!Game1.eventUp && !cart.gamePaused && mode != "未知模式" && Field(cart, "gameOver") is false &&
+            theme is int track && track != MineCart.endingCutscene &&
+            phase is "标题" or "地图" or "过场" or "行驶中" or "等待恢复" or "准备中" or "结算" or "已到终点")
+            Offer("challenge", $"整局挑战 · {mode}模式，自动起跳和过关，最多 30 分钟，本局结束停手",
+                key + ":" + levels, () => Hold(ChallengeFrames, new CartPlay(cart).Next, true));
         if (phase is "标题" or "地图" or "过场")
             Offer("advance", phase == "标题" ? "开始赛车" : "跳过当前" + phase, key, () => Hold(1, () => new[] { Keys.Space }));
         if (phase == "行驶中" && !cart.isJumpPressed)
@@ -275,11 +310,13 @@ internal sealed class Arcade
         });
         return new
         {
-            status = $"祝尼魔赛车 · {mode} · {phase} · 得分 {score ?? "未知"} · 金币 {cart.coinCount}",
-            phase, mode, score, lives, cart.coinCount, cart.isJumpPressed, x = player?.position.X, y = player?.position.Y,
+            status = $"祝尼魔赛车 · {mode} · {phase}{progress} · 得分 {score ?? "未知"} · 金币 {cart.coinCount}" + ChallengeStatus(),
+            phase, mode, score, lives, levels, theme, cart.coinCount, cart.isJumpPressed, x = player?.position.X, y = player?.position.Y,
             grounded = player?.IsGrounded(), jumping = player?.IsJumping(), remaining, actions = Rows()
         };
     }
+
+    private string ChallengeStatus() => challenge ? $" · 整局挑战剩余 {remaining} 帧，F7 全停" : "";
 
     private static bool NeedJump(MineCart cart, MineCart.MineCartCharacter player)
     {

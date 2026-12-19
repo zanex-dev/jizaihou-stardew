@@ -7,7 +7,7 @@ $root = (Get-Item -LiteralPath $Game -ErrorAction Stop).FullName
 $mods = Join-Path $root 'Mods'
 $target = Join-Path $mods 'StardewBridge'
 $versions = Join-Path $root '_versions'
-$package = Join-Path $PSScriptRoot 'StardewBridge\dist\StardewBridge-0.5.0.zip'
+$package = Join-Path $PSScriptRoot 'StardewBridge\dist\StardewBridge-0.7.0.zip'
 
 function Assert-StardewStopped {
     foreach ($app in Get-Process -Name 'Stardew Valley','StardewModdingAPI' -ErrorAction SilentlyContinue) {
@@ -34,7 +34,7 @@ foreach ($path in $mods, $target, $versions) {
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $stage = Join-Path $root ('.StardewBridge-' + [guid]::NewGuid().ToString('N'))
-$names = 'manifest.json','StardewBridge.dll'
+$names = 'manifest.json','StardewBridge.dll','LICENSE'
 $null = [IO.Directory]::CreateDirectory($stage)
 try {
     $zip = [IO.Compression.ZipFile]::OpenRead($package)
@@ -50,7 +50,7 @@ try {
     }
     $info = Get-Content -LiteralPath (Join-Path $stage 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
     $dll = [Reflection.AssemblyName]::GetAssemblyName((Join-Path $stage 'StardewBridge.dll'))
-    if ($info.UniqueID -ne 'ZanexDev.StardewBridge' -or $info.Version -ne '0.5.0' -or
+    if ($info.UniqueID -ne 'ZanexDev.StardewBridge' -or $info.Version -ne '0.7.0' -or
         $info.EntryDll -ne 'StardewBridge.dll' -or $dll.Name -ne 'StardewBridge') {
         throw '模组标识、版本或程序集不匹配，安装已停止。'
     }
@@ -94,7 +94,7 @@ try {
         }
         throw
     }
-    Write-Output "StardewBridge 0.5.0 已安装到 $target"
+    Write-Output "StardewBridge 0.7.0 已安装到 $target"
     Write-Output '请在启动控制器的终端设置 STARDEW_TRIO_SAVE 和 STARDEW_TRIO_HOST，详见星露谷求助.md。'
 } finally {
     if (Test-Path -LiteralPath $stage) {

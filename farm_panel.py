@@ -1,5 +1,6 @@
-"""星露谷派单台。所有请求交给 farm_actions，Tk 主线程只处理界面。"""
+"""星露谷派单台。后台线程请求操作或农活安排，Tk 主线程只处理界面。"""
 from collections import defaultdict
+from dataclasses import dataclass
 from queue import Empty, SimpleQueue
 import threading
 import time
@@ -10,21 +11,92 @@ from farm_seats import SEATS as HELPERS
 
 
 SEATS = {"p1": "房主", **HELPERS}
+STRATEGIES = {"基本品种":"basic","估算收益":"profit","先用库存":"stock","补种收集包":"community"}
+PRIORITIES = {"农活优先":"balanced","出货优先":"income","下矿优先":"mining","走访优先":"friends"}
 GROUPS = {"craft": "工坊", "build": "建筑", "house": "改造", "delivery": "递物", "social": "家庭",
-          "festival": "节庆", "game": "游戏"}
+          "festival": "节庆", "game": "游戏", "passage": "开路"}
 GAME_PANELS = ("play", "entry", "arcade", "booth", "casino", "fair")
 GAMES = {"AbigailGame": "草原之王", "MineCart": "祝尼魔赛车", "Darts": "飞镖", "CraneGame": "抓娃娃",
          "FishingGame": "展览会钓鱼", "TargetGame": "弹弓", "CalicoJack": "21 点", "Slots": "老虎机"}
-PLACES = {"Farm": "农场", "FarmHouse": "农舍", "Beach": "海滩", "Town": "鹈鹕镇", "ScienceHouse": "木匠店"}
+PLACES = {"Farm": "农场", "FarmHouse": "农舍", "Beach": "海滩", "Town": "鹈鹕镇", "ScienceHouse": "木匠店",
+          "BusStop": "巴士站", "Desert": "沙漠", "SkullCave": "骷髅洞穴入口",
+          "Forest": "煤矿森林", "Submarine": "夜市潜艇", "BeachNightMarket": "夜市",
+          "MermaidHouse": "美人鱼船", "DesertFestival": "沙漠节", "MovieTheater": "电影院",
+          "Club": "赌场", "Saloon": "星之果实餐吧", "IslandSouthEastCave": "海盗湾"}
 MENUS = {"TailoringMenu": "缝纫机", "ForgeMenu": "锻造台", "DyeMenu": "染缸",
          "CharacterCustomization": "选色或装扮", "CarpenterMenu": "木匠店",
-         "Placement": "布局预览", "ShopMenu": "商店", "PendingProposalDialog": "等待答复"}
+         "Placement": "布局预览", "ShopMenu": "商店", "PendingProposalDialog": "等待答复",
+         "NumberSelectionMenu": "选择数量", "DialogueBox": "对话", "ItemGrabMenu": "物品栏"}
 BUILDINGS = {"Coop": "鸡舍", "Big Coop": "大鸡舍", "Deluxe Coop": "豪华鸡舍",
              "Barn": "畜棚", "Big Barn": "大畜棚", "Deluxe Barn": "豪华畜棚"}
 FOREST, LEAF, MINT = "#183F36", "#247354", "#E4F2E9"
 PAGE, CARD, LINE = "#F3F3EC", "#FFFFFF", "#DCE5DC"
 INK, MUTED, SUN, WARM = "#193A32", "#566A63", "#F6CE73", "#FFF3D9"
 FONT = "Microsoft YaHei UI"
+
+
+@dataclass(frozen=True)
+class Advice:
+    stage: str
+    text: str
+    until: float = 0
+    plans: tuple = ()
+
+
+@dataclass
+class Daily:
+    seats: tuple
+    days: int
+    options: dict
+    save: str
+    session: str
+    models: bool = False
+    expected: dict = None
+    stop: threading.Event = None
+
+    def preview(self):
+        import farm_daily
+        return farm_daily.preview(self.seats, **self.options)
+
+    def run(self, report):
+        import farm_daily
+        return farm_daily.run(self.seats, days=self.days, models=self.models, **self.options, expected=self.expected,
+                              stop=self.stop, report=report)
+
+
+@dataclass
+class Trip:
+    seat: str
+    options: dict
+    save: str
+    session: str
+    expected: dict = None
+    stop: threading.Event = None
+
+    def preview(self):
+        import farm_expedition
+        return farm_expedition.preview(self.seat, **self.options)
+
+    def run(self, report):
+        import farm_expedition
+        return farm_expedition.run(self.seat, **self.options, expected=self.expected, stop=self.stop, report=report)
+
+    def matches(self, grant, view):
+        route = view.get("route") or {}
+        price = grant.get("price")
+        defaults = dict(store=False, meal=False, stairs=False)
+        return (isinstance(grant.get("options"), dict)
+                and defaults | grant["options"] == defaults | dict(seat=self.seat, **self.options)
+                and grant.get("session") == self.session and grant.get("origin") == view.get("map")
+                and grant.get("request") == (view.get("receipt") or {}).get("request")
+                and grant.get("desert") == route.get("desert") in ("Desert", "DesertFestival")
+                and type(price) is int and price == route.get("fare") and 0 <= price <= self.options["fare"]
+                and type(route.get("limit")) is int and price <= route["limit"])
+
+
+def festival_scene(view):
+    state = (view.get("panels") or {}).get("festival") or {}
+    return view.get("session"), view.get("map"), view.get("festival"), state.get("phase")
 
 
 def place(name):
@@ -51,7 +123,7 @@ def summary(group, data):
     rows = []
     if data.get("status"):
         rows.append(data["status"])
-    if group == "casino":
+    if group == "casino" and {"coins", "spent", "remaining"} <= data.keys():
         rows.append(f"齐币余额 {data['coins']} · 已授权 {data['spent']} · 今日额度还剩 {data['remaining']}")
         if data.get("last"):
             rows.append(data["last"])
@@ -66,6 +138,14 @@ def summary(group, data):
     elif group == "festival" and data.get("display"):
         rows.append("展台  " + "  ".join(f"{i+1} {obj['name'] if obj else '空'}"
                                            for i, obj in enumerate(data["display"])))
+    elif group == "festival" and data.get("tiers"):
+        tiers = []
+        for tier in data["tiers"]:
+            target = tier["target"]
+            left = target - data["score"]
+            state = "已发奖" if tier["claimed"] else "可领" if left <= 0 else f"还差 {left}"
+            tiers.append(f"{target} 条{state}")
+        rows.append(" · ".join(tiers))
     elif group == "craft":
         def item(i):
             return f"{i['name']} ×{i['count']}" if i else "空"
@@ -209,6 +289,36 @@ class FarmPanel:
         self.rows = []
         self.seat, self.group = "p1", ""
         self.view = self.choice = None
+        self.advice = None
+        self.daily, self.daily_note = None, ""
+        self.daily_reports, self.report_save = (), None
+        self.daily_seats = {s: tk.BooleanVar(root) for s in ("p2", "p3", "p4") if s in SEATS}
+        self.daily_days, self.daily_limit = tk.StringVar(root, "1"), tk.StringVar(root, "8")
+        self.daily_relay, self.daily_pets = tk.BooleanVar(root), tk.BooleanVar(root)
+        self.daily_refill, self.daily_sow = tk.BooleanVar(root), tk.BooleanVar(root)
+        self.daily_gold = tk.StringVar(root, "0")
+        self.daily_models = tk.BooleanVar(root)
+        self.daily_till = tk.BooleanVar(root)
+        self.strategy = tk.StringVar(root, "基本品种")
+        import farm_autonomy
+        self.projects = {"关闭": None, **{v:k for k,v in farm_autonomy.PROJECTS.items()}}
+        self.roles = {v:k for k,v in farm_autonomy.ROLES.items()}
+        self.project = tk.StringVar(root, "关闭")
+        self.daily_roles = {s:tk.StringVar(root, "机动") for s in self.daily_seats}
+        self.priority = tk.StringVar(root, "农活优先")
+        self.miner = tk.StringVar(root, "轮换")
+        self.allowances = {k: tk.StringVar(root, "0") for k in ("ship", "visits", "gifts", "tickets")}
+        self.daily_store, self.daily_meal = tk.BooleanVar(root), tk.BooleanVar(root)
+        self.goal_text, self.goal_job = "", None
+        for var in (*self.daily_seats.values(), self.daily_days, self.daily_limit, self.daily_till, self.strategy, self.project, *self.daily_roles.values(),
+                    self.priority, self.miner, *self.allowances.values(), self.daily_store, self.daily_meal,
+                    self.daily_relay, self.daily_pets, self.daily_refill, self.daily_sow, self.daily_gold, self.daily_models):
+            var.trace_add("write", self._edit_daily)
+        self.trip, self.trip_note = None, ""
+        self.trip_fare, self.trip_mode = tk.StringVar(root, "0"), tk.StringVar(root, "delve")
+        self.trip_store, self.trip_meal, self.trip_stairs = (tk.BooleanVar(root) for _ in range(3))
+        for var in (self.trip_fare, self.trip_mode, self.trip_store, self.trip_meal, self.trip_stairs):
+            var.trace_add("write", self._edit_trip)
         self.generation = 0
         self.next_read = self.updated = 0
         self.message = tk.StringVar(root)
@@ -260,6 +370,8 @@ class FarmPanel:
         self.accept.pack(side="right", padx=(8, 0))
         self.reject = button(bar, "取消", self.cancel, PAGE)
         self.reject.pack(side="right")
+        self.stop_daily = button(bar, "停止农活", lambda: self._stop_job(self.daily), SUN)
+        self.stop_trip = button(bar, "停止出行", lambda: self._stop_job(self.trip), SUN)
         feedback = tk.Frame(bar, bg=CARD)
         feedback.pack(fill="x", expand=True)
         self.caption = label(feedback, bold=True, fg=LEAF)
@@ -272,7 +384,7 @@ class FarmPanel:
         center.pack(fill="both", expand=True, padx=18, pady=(0, 14))
         sidebar = tk.Frame(center, bg=CARD)
         sidebar.pack(side="left", fill="y", padx=(0, 14))
-        chest = tk.Frame(sidebar, bg=MINT, padx=14, pady=13)
+        self.chest = chest = tk.Frame(sidebar, bg=MINT, padx=14, pady=13)
         chest.pack(fill="x")
         label(chest, "共享鱼饵箱", size=12, bold=True).pack(fill="x")
         self.chest_origin = label(chest, fg=MUTED, size=9, pady=3)
@@ -294,7 +406,7 @@ class FarmPanel:
         self.filters = {}
         tabs = tk.Frame(work, bg=CARD)
         tabs.pack(fill="x", padx=12, pady=12)
-        for key, title in {"": "全部", **GROUPS}.items():
+        for key, title in {"": "全部", **GROUPS, "daily": "农活", "trip": "出行"}.items():
             control = button(tabs, title, lambda g=key: self.filter(g))
             control.configure(padx=3)
             control.pack(side="left", fill="x", expand=True, padx=(0, 3))
@@ -308,6 +420,9 @@ class FarmPanel:
                 break
 
     def close(self):
+        for job in (self.daily, self.trip):
+            if job and job.stop:
+                job.stop.set()
         self.root.after_cancel(self.timer)
         self.root.destroy()
 
@@ -328,7 +443,21 @@ class FarmPanel:
                 seat, generation, op, result, error = self.queue.get_nowait()
             except Empty:
                 break
-            if op == "send":
+            if isinstance(op, tuple):
+                if op[0] == "goals":
+                    if self.goal_job is op[1] and generation == self.generation and seat == self.seat:
+                        self.goal_job = None
+                        self.goal_text = error or result
+                        self._display()
+                elif isinstance(op[1], Trip):
+                    self._trip_result(*op, result, error)
+                else:
+                    self._daily_result(*op, result, error)
+            elif isinstance(op, Advice):
+                # 建议请求与操作、读帧分开。取消、切席后，即便旧请求最后到达也不复用。
+                if op is self.advice and seat == self.seat and generation == self.generation:
+                    self._advice_result(result, error)
+            elif op == "send":
                 self.sending.discard(seat)
                 self.awaiting.add(seat)
                 self.notes[seat] = error or result["result"]
@@ -348,13 +477,19 @@ class FarmPanel:
         now = time.monotonic()
         if self.view and now-self.updated > 4 and self.seat not in self.sending:
             self._offline("连接超时，已停止派单，正在重连")
+        if self.advice and self.advice.until and now >= self.advice.until:
+            self.advice = Advice("notice", "本次建议已过期，请按当前场景重新获取")
+            self._display()
         if now >= self.next_read:
             self.refresh()
         self.timer = self.root.after(55, self._pump)
 
     def _offline(self, reason):
         self.fault = reason
-        self.view = self.choice = None
+        self.view = self.choice = self.advice = None
+        self._discard_pending()
+        if self.trip and self.trip.stop and self.trip.seat == self.seat:
+            self.trip.stop.set()
         self._display()
 
     def _incoming(self, snapshot):
@@ -365,7 +500,28 @@ class FarmPanel:
         self.awaiting.discard(self.seat)
         self.updated = time.monotonic()
         self.view = snapshot
+        if self.report_save and snapshot.get("save") != self.report_save:
+            self.daily_reports, self.report_save = (), None
+            self.daily_note = ""
+        if self.daily:
+            if self.daily.stop:
+                # 正常换日也会更换 session。跨日授权由 farm_daily 核对。
+                if snapshot.get("save") and snapshot["save"] != self.daily.save:
+                    self.daily.stop.set()
+            elif (snapshot.get("session") != self.daily.session or snapshot.get("save") != self.daily.save
+                  or snapshot.get("paused")):
+                self._discard_pending()
         changed = any(snapshot.get(k) != previous.get(k) for k in ("session", "name", "map", "save", "menu", "minigame"))
+        if self.trip:
+            if self.trip.stop:
+                if snapshot.get("save") != self.trip.save or snapshot.get("session") != self.trip.session or snapshot.get("paused"):
+                    self.trip.stop.set()
+            elif (changed or not self._can_trip() or snapshot.get("route") != previous.get("route")
+                  or snapshot.get("receipt") != previous.get("receipt")):
+                self._discard_pending()
+        if self.advice and (changed or snapshot.get("paused") or festival_scene(snapshot) != festival_scene(previous)
+                            or any(snapshot.get(k) != previous.get(k) for k in ("busy", "stopped", "buttons"))):
+            self.advice = None
         if self.choice and (changed or not self._valid(self.choice)):
             self.choice = None
             self.notes[self.seat] = "选项已变化，本次未发送。请重新选择"
@@ -377,41 +533,293 @@ class FarmPanel:
             self.notes.pop(self.seat, None)
         self._display(reset=changed, hold_actions=receipt_frame and not changed)
 
-    def switch(self, seat):
-        if seat == self.seat or seat not in self.seats:
+    def switch(self, seat, *, group=""):
+        if seat not in self.seats or (seat == self.seat and not group):
             return
         self.seat = seat
         self.generation += 1
-        self.choice = self.view = None
+        self.choice = self.view = self.advice = None
+        self._discard_pending()
         self.fault = ""
-        self.group = ""
+        self.group = group
         self._display(reset=True)
         self.next_read = 0
         self.refresh()
 
     def filter(self, group):
         self.group = group
-        self.choice = None
+        self.choice = self.advice = None
+        self._discard_pending()
         self._display(reset=True)
 
+    def _discard_pending(self):
+        self.goal_text, self.goal_job = "", None
+        if self.daily and not self.daily.stop:
+            self.daily, self.daily_note = None, ""
+        if self.trip and not self.trip.stop:
+            self.trip, self.trip_note = None, ""
+
+    def _edit_daily(self, key, *_):
+        if key == str(self.strategy) and self.strategy.get() == "补种收集包":
+            self.project.set("社区中心")
+        if key == str(self.project) and self.strategy.get() == "补种收集包" and self.project.get() != "社区中心":
+            self.daily_sow.set(False)
+        if key == str(self.daily_sow) and not self.daily_sow.get():
+            self.daily_gold.set("0")
+            self.strategy.set("基本品种")
+        if key == str(self.allowances["tickets"]) and self.allowances["tickets"].get() == "0":
+            self.miner.set("轮换")
+            self.daily_store.set(False)
+            self.daily_meal.set(False)
+        if self.group == "daily" and not (self.daily and self.daily.stop):
+            self.daily, self.daily_note = None, ""
+            self._display()
+
+    def _daily_settings(self):
+        seats = tuple(s for s, var in self.daily_seats.items() if var.get())
+        values = self.daily_days.get(), self.daily_limit.get()
+        amount = self.daily_gold.get()
+        if (not all(v.isdecimal() and len(v) <= 2 for v in values)
+                or not amount.isdecimal() or len(amount) > 4 or (int(amount) and not self.daily_sow.get())):
+            return None
+        days, limit = map(int, values)
+        if seats and 1 <= days <= 28 and 1 <= limit <= 64:
+            opts = dict(limit=limit, relay=self.daily_relay.get(), pets=self.daily_pets.get(),
+                        refill=self.daily_refill.get(), sow=self.daily_sow.get(), gold=int(amount))
+            if self.daily_till.get():
+                opts["till"] = True
+            if self.daily_sow.get() and self.strategy.get() != "基本品种":
+                opts["strategy"] = STRATEGIES[self.strategy.get()]
+            if any(not v.get().isdecimal() or len(v.get()) > 5 for v in self.allowances.values()):
+                return None
+            import farm_life
+            try:
+                if project := self.projects[self.project.get()]:
+                    opts["autonomy"] = dict(project=project,roles={s:self.roles[self.daily_roles[s].get()] for s in seats})
+                amounts = {k: int(v.get()) for k,v in self.allowances.items()}
+                life = farm_life.settings(dict(**amounts, goal=PRIORITIES[self.priority.get()],
+                    miner="auto" if self.miner.get()=="轮换" else self.miner.get().lower(),
+                    store=self.daily_store.get(), meal=self.daily_meal.get()), seats)
+            except (ValueError, KeyError):
+                return None
+            if life:
+                opts["life"] = life
+            return seats, days, opts
+
+    def _can_schedule(self):
+        return bool(self.view and self.view.get("session") and self.view.get("save")
+                    and not self.view.get("paused") and time.monotonic()-self.updated <= 4
+                    and not self.sending and self.seat not in self.awaiting)
+
+    def _can_daily(self):
+        return self.group == "daily" and not self.trip and self._can_schedule()
+
+    def _preview_daily(self):
+        settings = self._daily_settings()
+        if self.daily or not settings or not self._can_daily():
+            return
+        self.daily_reports, self.report_save = (), self.view["save"]
+        self.daily = Daily(*settings, self.view["save"], self.view["session"], models=self.daily_models.get())
+        self.daily_note = "正在读取农场状态…"
+        self._start(("preview", self.daily), self.daily.preview)
+        self._display()
+
+    def _run_daily(self):
+        job = self.daily
+        if not job or job.stop or not job.expected:
+            return
+        if (not self._can_daily() or (job.seats, job.days, job.options) != self._daily_settings()
+                or job.models != self.daily_models.get() or job.save != self.view["save"] or job.session != self.view["session"]):
+            self.cancel()
+            return
+        self.daily_note = "正在启动农活…"
+        self._launch(job, self.stop_daily)
+
+    def _launch(self, job, stop_button):
+        job.stop = threading.Event()
+        stop_button.configure(state="normal")
+        stop_button.pack(side="right", before=self.reject, padx=8)
+        out = self.queue
+        self._start(("done", job), job.run, lambda text: out.put((None, None, ("progress", job), text, None)))
+        self._display()
+
+    def _stop_job(self, job):
+        if job and job.stop:
+            job.stop.set()
+            self._display()
+
+    def _daily_result(self, stage, job, result, error):
+        # 切页也能停止已启动的农活，但取消或修改后迟到的预览必须丢弃。
+        if self.daily is not job:
+            return
+        if stage == "preview" and not error:
+            if not self._can_daily():
+                self._discard_pending()
+            elif (isinstance(result, dict) and result.get("id") and result.get("day") is not None
+                  and isinstance(result.get("text"), str) and result["text"].strip()):
+                job.expected = result
+                self.daily_note = result["text"]
+            else:
+                error = "农活预览不完整，请重新预览"
+        elif stage == "progress":
+            self.daily_note = result
+            if job.options.get("autonomy") and self.report_save == job.save:
+                if result.startswith("早上分工") or " · 收工小结\n" in result:
+                    self.daily_reports = (result, *self.daily_reports[:55])
+        if error or stage == "done":
+            self.stop_daily.pack_forget()
+            if job.stop:
+                self.daily_gold.set("0")
+                for var in self.allowances.values():
+                    var.set("0")
+                self.daily_till.set(False)
+            if job.models:
+                self.daily_models.set(False)
+            self.daily = None
+            self.daily_note = error or result
+        self._display()
+
+    def _edit_trip(self, *_):
+        if self.trip_mode.get() != "expedition" and self.trip_stairs.get():
+            self.trip_stairs.set(False)
+        if self.group == "trip" and not (self.trip and self.trip.stop):
+            self.trip, self.trip_note = None, ""
+            self._display()
+
+    def _trip_settings(self):
+        fare, mode = self.trip_fare.get(), self.trip_mode.get()
+        if fare.isdecimal() and len(fare) <= 3 and int(fare) <= 500 and mode in ("delve", "guard", "expedition"):
+            extras = {k: True for k,v in (("store",self.trip_store), ("meal",self.trip_meal),
+                      ("stairs",self.trip_stairs)) if v.get()}
+            return dict(fare=int(fare), mode=mode, **extras)
+
+    def _can_trip(self):
+        return bool(self.group == "trip" and not self.daily and self.seat in self.daily_seats and self._can_schedule()
+                    and self.view.get("name") == SEATS[self.seat] and (self.view.get("route") or {}).get("ready") is True
+                    and not any(self.view.get(k) for k in ("busy", "menu", "minigame", "festival")))
+
+    def _preview_trip(self):
+        settings = self._trip_settings()
+        if self.trip or not settings or not self._can_trip():
+            return
+        self.trip = Trip(self.seat, settings, self.view["save"], self.view["session"])
+        self.trip_note = "正在核对车票、装备和出发地点…"
+        self._start(("preview", self.trip), self.trip.preview)
+        self._display()
+
+    def _run_trip(self):
+        job = self.trip
+        if not job or job.stop or not job.expected:
+            return
+        if (not self._can_trip() or job.seat != self.seat or job.options != self._trip_settings()
+                or job.save != self.view["save"] or job.session != self.view["session"]
+                or not job.matches(job.expected, self.view)):
+            self.cancel()
+            return
+        self.trip_note = "正在启动出行…"
+        self._launch(job, self.stop_trip)
+
+    def _trip_result(self, stage, job, result, error):
+        if self.trip is not job:
+            return
+        if stage == "preview" and not error:
+            if not self._can_trip():
+                self._discard_pending()
+            elif (isinstance(result, dict) and result.get("id") and type(result.get("day")) is int
+                  and isinstance(result.get("text"), str) and result["text"].strip() and job.matches(result, self.view)):
+                job.expected = result
+                self.trip_note = result["text"]
+            else:
+                error = "出行预览不完整或路线已变化，请重新预览"
+        elif stage == "progress":
+            self.trip_note = result
+        if error or stage == "done":
+            self.stop_trip.pack_forget()
+            if job.stop:
+                self.trip_fare.set("0")
+                for var in (self.trip_store, self.trip_meal, self.trip_stairs):
+                    var.set(False)
+            self.trip = None
+            self.trip_note = f"{job.seat.upper()} · {error or result}"
+            self.notes[job.seat] = self.trip_note
+        self._display()
+
+    def _can_plan(self):
+        return bool(self.group == "festival" and self.view and self.view.get("session") and self.view.get("map")
+                    and not self.view.get("paused") and self.seat not in self.sending and self.seat not in self.awaiting
+                    and time.monotonic() - self.updated <= 4)
+
+    def _model_notice(self):
+        if not self._can_plan():
+            return
+        self.choice = None
+        self.advice = Advice("consent", "仅向同场各席已配置的模型发送该席精简的节庆选项、同场助手人数和必要数值。"
+                             "角色名和存档名留在本机。模型可能在远端，调用可能计费。"
+                             "只询问这一轮，不会执行操作。", time.monotonic()+30)
+        self._display()
+
+    def _request_plan(self, consent=None):
+        now = time.monotonic()
+        if not self._can_plan() or self.advice and self.advice.stage == "pending":
+            return
+        if consent is not None and (consent is not self.advice or consent.stage != "consent" or now >= consent.until):
+            return
+        self.choice = None
+        text = "正在询问模型。取消只会忽略结果，无法撤回已发出的请求。" if consent else "正在读取各席的节庆选项"
+        self.advice = Advice("pending", text, now+90)
+        self._start(self.advice, self.api.plan_festival, self.seat, use_models=consent is not None)
+        self._display()
+
+    def _advice_result(self, result, error):
+        now = time.monotonic()
+        if not self._can_plan() or now >= self.advice.until:
+            self.advice = None
+        elif error:
+            self.advice = Advice("notice", "本次未能取得建议，请核对场地和连接后重试")
+        elif tuple(result.get(k) for k in ("session", "map", "festival", "phase")) != festival_scene(self.view):
+            self.advice = Advice("notice", "节庆场景已变化，请重新获取建议")
+        else:
+            plans = tuple(row for row in result["plans"] if row["seat"] in self.seats and row["seat"] != "p1")
+            self.advice = Advice("ready", result["status"], now+30, plans)
+        self._display()
+
+    def _review_seat(self, advice, seat):
+        if advice is not self.advice or not self._can_plan() or time.monotonic() >= advice.until:
+            return
+        # 包括查看本席在内，一律重新读取。建议不带入选择或提交路径。
+        self.switch(seat, group="festival")
+
     def _valid(self, button_data):
-        return bool(self.view and not self.view.get("paused") and self.seat not in self.sending
+        return bool(not button_data["op"].startswith(("trip.", "ship.")) and self.view and not self.view.get("paused")
+                    and self.seat not in self.sending
+                    and (not self._running() or button_data["op"] == "play.stop")
                     and self.seat not in self.awaiting
                     and button_data in self.view["buttons"] and time.monotonic()-self.updated <= 4)
 
+    def _running(self):
+        return bool(self.daily and self.daily.stop or self.trip and self.trip.stop)
+
     def choose(self, action):
         if self._valid(action):
+            self.advice = None
             self.choice = action
             if action["op"] == "play.stop":
                 self.confirm()
                 return
-            self._feedback()
+            self._display()
 
     def cancel(self):
-        self.choice = None
-        self._feedback()
+        self.choice = self.advice = None
+        self._discard_pending()
+        self._display()
 
     def confirm(self):
+        if self.group == "daily":
+            self._run_daily()
+            return
+        if self.group == "trip":
+            self._run_trip()
+            return
         if not self.choice or not self._valid(self.choice):
             self.cancel()
             return
@@ -427,19 +835,22 @@ class FarmPanel:
             title, note = "等待玩家确认", f"{self.view['name']}  ·  {self.choice['label']}"
         elif self.seat in self.sending:
             title, note = "等待游戏回执", "请求已发送，请勿重复操作"
-            if self.view and (self.view.get("minigame") or self.group in ("festival", "game") or
+            if self.view and (self.view.get("minigame") or self.group in ("festival", "game", "passage") or
                               any((self.view.get("panels") or {}).get(k) for k in ("entry","arcade","festival"))):
                 note = "请在 7 秒内切回游戏，超时会取消。已开始的输入在失焦时停止"
         elif self.view and self.view.get("paused"):
             title, note = "派单已暂停", "在房主分屏按 Ctrl + Shift + F9 恢复"
         elif not self.view:
             title, note = "连接提示", self.fault or "正在读取游戏状态"
+        elif self._running():
+            title = "出行中" if self.trip else "农活中"
+            note = "请先停止当前安排。分屏下停手后怪物仍会攻击。" if self.trip else "请先停止农活再派发其他操作。"
         else:
             title, note = "最近回执", self.notes.get(self.seat, "选择一项操作，核对角色和代价后确认")
         self.caption.configure(text=title, fg="#9A5A15" if self.choice else LEAF)
         self.message.set(note)
-        for control in (self.accept, self.reject):
-            control.configure(state="normal" if self.choice else "disabled")
+        self.accept.configure(text="确认执行", state="normal" if self.choice else "disabled")
+        self.reject.configure(state="normal" if self.choice or self.advice else "disabled")
         self.accept.configure(bg=LEAF if self.choice else LINE)
         for row, widget in self.rows:
             widget.configure(bg=WARM if row == self.choice else PAGE)
@@ -467,15 +878,34 @@ class FarmPanel:
         self.chest_origin.configure(text=origin)
         for field, widget in zip(("stock", "keep", "available"), self.quantities):
             widget.configure(text=box.get(field, "—"))
-        orders = [order_lines(o) for o in data.get("orders") or []]
-        self.orders_heading.configure(text=f"蟹笼工单  ·  {len(orders)}")
-        self.orders.update(orders, lambda frame: self._draw_orders(frame, orders), reset)
+        if self.daily and self.daily.stop and self.daily.stop.is_set():
+            self.stop_daily.configure(state="disabled")
+        if self.trip and self.trip.stop and self.trip.stop.is_set():
+            self.stop_trip.configure(state="disabled")
+        if self.group == "daily":
+            self._display_daily(reset)
+            return
+        if self.group == "trip":
+            self._display_trip(reset)
+            return
+        if self.group == "festival":
+            self.chest.pack_forget()
+            self.orders_heading.configure(text="分工建议")
+            self.orders.update(("festival", self.advice, self._can_plan()), self._draw_advice, reset)
+        else:
+            if not self.chest.winfo_manager():
+                self.chest.pack(fill="x", before=self.orders_heading)
+            orders = [order_lines(o) for o in data.get("orders") or []]
+            self.orders_heading.configure(text=f"蟹笼工单  ·  {len(orders)}")
+            self.orders.update(orders, lambda frame: self._draw_orders(frame, orders), reset)
         groups = defaultdict(list)
         for row in data.get("buttons", []):
             kind = row["op"].partition(".")[0]
+            if kind in ("trip", "ship"):
+                continue
             key = "game" if kind in GAME_PANELS else kind
-            if kind == "play" and self.group == "festival":
-                key = "festival"
+            if kind == "play" and self.group in ("festival", "passage"):
+                key = self.group
             groups[key].append(row)
         sections = []
         panels = data.get("panels") or {}
@@ -484,6 +914,14 @@ class FarmPanel:
             text = summary(group, state)
             if group == "game":
                 text = "\n".join(filter(None, [*(summary(k, panels.get(k)) for k in GAME_PANELS), data.get("stopped")]))
+            if group == "passage" and self.group:
+                text = text or "选一名已到农场的助手。先查看路线，核对障碍和工具后再确认开路。"
+                if data.get("stopped"):
+                    text += "\n" + data["stopped"]
+            if group == "festival" and self.group and text and not data.get("minigame"):
+                assistance = summary("play", panels.get("play")) if data.get("busy") else data.get("stopped")
+                if assistance:
+                    text += "\n" + assistance
             if group == "festival" and data.get("festival") and not text:
                 text = f"当前节庆 {data['festival']['id']} · 可用终端查询节庆操作"
             if group in ("festival","game") and self.group and not text:
@@ -494,8 +932,263 @@ class FarmPanel:
                 sections.append((group, text, groups[group]))
         disabled = paused or self.seat in self.sending or self.seat in self.awaiting
         if not hold_actions:
-            self.actions.update((sections, disabled, bool(data)), lambda f: self._draw_actions(f, sections, disabled), reset)
+            self.actions.update((sections, disabled, bool(data), self._running()),
+                                lambda f: self._draw_actions(f, sections, disabled), reset)
         self._feedback()
+
+    def _display_daily(self, reset):
+        self.rows.clear()
+        self.chest.pack_forget()
+        self.orders_heading.configure(text="选择农活助手")
+        job = self.daily
+        running = bool(job and job.stop)
+        settings = self._daily_settings()
+        available = self._can_daily()
+        ready = available and settings and job and job.expected and not running
+        self.orders.update(("daily", running), self._draw_daily_options)
+        self.seed_budget.configure(state="normal" if self.daily_sow.get() and not running else "disabled")
+        self.seed_choice.configure(state="readonly" if self.daily_sow.get() and not running else "disabled")
+        for s, field in self.role_fields.items():
+            field.configure(state="readonly" if not running and self.project.get() != "关闭"
+                            and self.daily_seats[s].get() else "disabled")
+        self.goal_button.configure(state="normal" if available and not job and self.goal_job is None else "disabled")
+        self.preview_button.configure(state="normal" if available and settings and not job else "disabled")
+        if running:
+            title = "正在停止农活" if job.stop.is_set() else "农活进行中"
+            note = "确认后请在 7 秒内切回游戏，失焦会停止。已提交的动作仍可能完成，分屏停手后怪物仍会攻击。"
+        elif ready:
+            title, note = "请核对农活安排", "确认后请在 7 秒内切回游戏，失焦会停止。"
+        elif self.trip:
+            title, note = "正在出行", "请先停止出行。分屏下停手后怪物仍会攻击。"
+        elif not available:
+            title, note = "暂不能安排农活", self.fault or "请先连接农场并恢复派单。"
+        elif not settings:
+            title, note = "设置农活", "请选择助手。天数 1–28，每席 1–64 项，送礼数不超过走访数。下矿须选本轮助手并设车费。"
+        elif job:
+            title, note = "正在预览", "取消后不会安排农活。"
+        else:
+            title, note = "准备安排农活", "先预览各席责任田和计划，确认后才会开始。"
+        self.caption.configure(text=title, fg="#9A5A15" if ready else LEAF)
+        self.message.set(note)
+        self.accept.configure(text="确认农活", state="normal" if ready else "disabled", bg=LEAF if ready else LINE)
+        self.reject.configure(state="normal" if job and not running else "disabled")
+        self.actions.update(("daily", settings, self.daily_models.get(), self.daily_note, self.goal_text, self.daily_reports), lambda f: self._draw_daily(f, settings), reset)
+
+    def _draw_daily_options(self, parent):
+        state = "disabled" if self.daily and self.daily.stop else "normal"
+
+        def check(text, var):
+            tk.Checkbutton(parent, text=text, variable=var, state=state, bg=CARD, fg=INK, activebackground=MINT,
+                           anchor="w", font=(FONT, 10), justify="left", wraplength=202).pack(fill="x", padx=12)
+
+        for seat, var in self.daily_seats.items():
+            check(f"{seat.upper()}  ·  {SEATS[seat]}", var)
+        for text, var, maximum in (("天数（1–28）", self.daily_days, 28),
+                                   ("每席每天（1–64 次）", self.daily_limit, 64)):
+            row = tk.Frame(parent, bg=CARD)
+            row.pack(fill="x", padx=14, pady=6)
+            ttk.Spinbox(row, from_=1, to=maximum, textvariable=var, state=state, width=5,
+                        font=(FONT, 10)).pack(side="right")
+            label(row, text).pack(side="left")
+            if var is self.daily_days:
+                presets = tk.Frame(parent, bg=CARD)
+                presets.pack(fill="x", padx=14)
+                for n in (1, 3, 7):
+                    button(presets, f"{n} 天", lambda d=n: self.daily_days.set(str(d)), state=state).pack(
+                        side="left", expand=True, fill="x", padx=2)
+        check("允许在所选责任田间接力", self.daily_relay)
+        check("摸室外畜禽", self.daily_pets)
+        check("按需去水边补水", self.daily_refill)
+        check("在空锄地播种", self.daily_sow)
+        row = tk.Frame(parent, bg=CARD)
+        row.pack(fill="x", padx=14, pady=6)
+        self.seed_budget = ttk.Spinbox(row, from_=0, to=9999, textvariable=self.daily_gold, width=5, font=(FONT, 10))
+        self.seed_budget.pack(side="right")
+        label(row, "整轮买种上限（金）").pack(side="left")
+        def select(title, var, values):
+            line = tk.Frame(parent, bg=CARD)
+            line.pack(fill="x", padx=14, pady=3)
+            label(line, title).pack(side="left")
+            field = ttk.Combobox(line, textvariable=var, values=tuple(values), width=9,
+                                 state="disabled" if state == "disabled" else "readonly")
+            field.pack(side="right")
+            return field
+
+        def optional(title, var):
+            line = tk.Frame(parent, bg=CARD)
+            line.pack(fill="x", padx=12)
+            tk.Checkbutton(line, text=title, variable=var, state=state, bg=CARD, fg=INK, activebackground=MINT,
+                           anchor="w", font=(FONT, 10)).pack(fill="x")
+
+        self.seed_choice = select("种植策略", self.strategy, STRATEGIES)
+        optional("逐格开垦自己田里的空地", self.daily_till)
+        check("询问模型优先项（可能计费）", self.daily_models)
+        tk.Frame(parent, bg=LINE, height=1).pack(fill="x", padx=14, pady=8)
+        label(parent, "自主生活  ·  选填", bold=True).pack(anchor="w", padx=14)
+        select("本轮目标", self.project, self.projects)
+        self.role_fields = {s:select(s.upper() + " 分工", var, self.roles) for s,var in self.daily_roles.items()}
+        tk.Frame(parent, bg=LINE, height=1).pack(fill="x", padx=14, pady=8)
+        label(parent, "生活安排  ·  全队整轮上限", bold=True).pack(anchor="w", padx=14)
+        select("优先安排", self.priority, PRIORITIES)
+        for key,title,cap in (("ship","出货份数",999), ("visits","走访次数",28),
+                              ("gifts","送礼份数",28), ("tickets","车费（金）",14000)):
+            row = tk.Frame(parent, bg=CARD)
+            row.pack(fill="x", padx=14, pady=3)
+            ttk.Spinbox(row, from_=0, to=cap, textvariable=self.allowances[key], width=6, state=state,
+                        increment=500 if key=="tickets" else 1, font=(FONT,10)).pack(side="right")
+            label(row, f"{title} ≤ {cap}").pack(side="left")
+        select("下矿助手", self.miner, ["轮换", *(s.upper() for s in self.daily_seats)])
+        optional("下矿时存取物资箱", self.daily_store)
+        optional("下矿时按需进食", self.daily_meal)
+        self.goal_button = button(parent, "查看当前席长期目标", self._read_goals)
+        self.goal_button.pack(fill="x", padx=14, pady=(8,0))
+        self.preview_button = button(parent, "预览农活", self._preview_daily, LEAF, CARD)
+        self.preview_button.pack(fill="x", padx=14, pady=10)
+
+    def _read_goals(self):
+        if not self._can_daily() or self.daily or self.goal_job:
+            return
+        import farm_goals
+        self.goal_job = object()
+        self.goal_text = "正在核对本席的社区、工具和建筑进度…"
+        self._start(("goals", self.goal_job), farm_goals.report, self.seat)
+        self._display()
+
+    def _draw_daily(self, parent, settings):
+        def line(text, heading=False):
+            self._line(parent, text, heading)
+
+        if self.daily_models.get():
+            line("日常农活  ·  询问模型（可能计费）", True)
+            line("确认后，每天最多问每位有活的助手一次。只发人数、可选任务数量及优先方向。预览不调用模型。")
+        else:
+            line("日常农活  ·  本地分工", True)
+        if settings:
+            seats, days, options = settings
+            who = "、".join(f"{s.upper()} {SEATS[s]}" for s in seats)
+            line(f"{who}\n{days} 天  ·  每席每天最多 {options['limit']} 次操作\n"
+                 f"接力 {'开' if options['relay'] else '关'}  ·  室外畜禽 {'开' if options['pets'] else '关'}\n"
+                 f"水边补水 {'开' if options['refill'] else '关'}  ·  空地播种 {'开' if options['sow'] else '关'}")
+            if options.get("autonomy"):
+                line("自主生活 · " + self.project.get() + "　" +
+                     "　".join(s.upper() + " " + self.daily_roles[s].get() for s in seats), True)
+                line("早晨按缺口和擅长的活儿分工，收工按实绩汇报。只用下方已允许的次数和预算，不提交捐赠或升级。")
+                if self.project.get()=="社区中心":
+                    line("可见收集包涉及的普通物品整类留用，不出货或送礼。想按缺口播种，请在左侧勾选播种并选「补种收集包」。")
+            if options["sow"]:
+                variety = "春种防风草、夏种萝卜、秋种小白菜" if self.strategy.get()=="基本品种" else self.strategy.get()
+                line(f"用助手自己的普通种子，{variety}，只在本季来得及收获时播种。"
+                     f"整轮所选助手合计买种上限 {options['gold']} 金，0 金不购买。每笔还受本席单笔上限约束。")
+            if options.get("till"):
+                line("可用锄头开垦本席责任田空格，不清障。")
+            if life := options.get("life"):
+                line(f"{self.priority.get()}  ·  出货 {life['ship']} 份，走访 {life['visits']} 次，送礼 {life['gifts']} 份，"
+                     f"下矿车费 {life['tickets']} 金。0 表示不授权。")
+                if life["tickets"]:
+                    line("短程最多到第 4 层。请核对手动接管和返程，分屏下即使停手怪物也会攻击。")
+        if self.goal_text:
+            line(self.goal_text)
+        line("每晚 22:00 或房主上床等待时，所选助手会尝试回屋、写日记并就寝。可能覆盖当天的日记和计划。是否过夜由房主决定。")
+        if self.daily_note:
+            tk.Frame(parent, height=1, bg=LINE).pack(fill="x", padx=15, pady=6)
+            line(self.daily_note)
+        for entry in self.daily_reports:
+            if entry != self.daily_note:
+                tk.Frame(parent, height=1, bg=LINE).pack(fill="x", padx=15, pady=6)
+                if " · 收工小结\n" in entry:
+                    entry = entry.partition("\n")[2]
+                title, _, text = entry.partition("\n")
+                line(title, True)
+                line(text)
+
+    @staticmethod
+    def _line(parent, text, heading=False):
+        item = label(parent, text, size=12 if heading else 10, bold=heading, wraplength=450,
+                     fg=INK if heading else MUTED)
+        item.pack(fill="x", padx=15, pady=6)
+        item.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(210, e.width-8)))
+
+    def _display_trip(self, reset):
+        self.rows.clear()
+        self.chest.pack_forget()
+        self.orders_heading.configure(text="选一位出行助手")
+        job, settings = self.trip, self._trip_settings()
+        running = bool(job and job.stop)
+        available = self._can_trip()
+        ready = available and settings and job and job.expected and not running
+        seat = job.seat if running else self.seat
+        self.orders.update(("trip", seat, running), lambda f: self._draw_trip_options(f, seat, running), reset)
+        self.stair_box.configure(state="normal" if not running and self.trip_mode.get()=="expedition" else "disabled")
+        self.preview_trip.configure(state="normal" if available and settings and not job else "disabled")
+        warning = "分屏停手后怪物仍会攻击，请及时接管。"
+        if running:
+            title = "正在停止出行" if job.stop.is_set() else f"{seat.upper()} 出行中"
+            note = "确认后 7 秒内切回游戏。已发出的动作仍可能完成。" + warning
+        elif ready:
+            title, note = "请核对出行安排", "确认后 7 秒内切回游戏，失焦会停止。" + warning
+        elif self.daily:
+            title, note = "正在安排农活", "停止农活后才能派助手出行。"
+        elif seat not in self.daily_seats:
+            title, note = "请选择助手", "在左侧选一个已配置的助手席位。房主保留手动控制。"
+        elif not available:
+            title, note = "暂不能安排出行", self.fault or "请核对连接和桥接版本，恢复派单，让助手在农场或小屋空闲。"
+        elif not settings:
+            title, note = "设置出行", "请选短程或迎战，票价上限填 0–500 的整数。"
+        elif job:
+            title, note = "正在预览", "取消后不会出发或买票。"
+        else:
+            title, note = "准备出行", "预览车票和装备，确认后才会出发。" + warning
+        self.caption.configure(text=title, fg="#9A5A15" if ready else LEAF)
+        self.message.set(note)
+        self.accept.configure(text="确认出行", state="normal" if ready else "disabled", bg=LEAF if ready else LINE)
+        self.reject.configure(state="normal" if job and not running else "disabled")
+        route = (self.view or {}).get("route") if seat == self.seat and seat in self.daily_seats else None
+        self.actions.update(("trip", seat, settings, route, self.trip_note),
+                            lambda f: self._draw_trip(f, seat, settings, route), reset)
+
+    def _draw_trip_options(self, parent, seat, running):
+        state = "disabled" if running else "normal"
+        for helper in self.daily_seats:
+            bg, fg = (LEAF, CARD) if helper == seat else (PAGE, INK)
+            button(parent, f"{helper.upper()}  ·  {SEATS[helper]}", lambda s=helper: self.switch(s, group="trip"),
+                   bg, fg, state=state, wraplength=195).pack(fill="x", padx=14, pady=3)
+        for title, value in (("短程下矿", "delve"), ("首层迎战", "guard"), ("长程下矿", "expedition")):
+            tk.Radiobutton(parent, text=title, variable=self.trip_mode, value=value, state=state, bg=CARD,
+                           activebackground=MINT, fg=INK, anchor="w", font=(FONT, 10)).pack(fill="x", padx=12)
+        row = tk.Frame(parent, bg=CARD)
+        row.pack(fill="x", padx=14, pady=6)
+        ttk.Spinbox(row, from_=0, to=500, textvariable=self.trip_fare, state=state, width=5,
+                    font=(FONT, 10)).pack(side="right")
+        label(row, "票价上限（金）").pack(side="left")
+        for title, var in (("存取物资箱",self.trip_store), ("按需进食",self.trip_meal), ("允许放梯",self.trip_stairs)):
+            box = tk.Checkbutton(parent, text=title, variable=var, state=state, bg=CARD, fg=INK, activebackground=MINT,
+                                 anchor="w", font=(FONT,10))
+            box.pack(fill="x", padx=12)
+            if var is self.trip_stairs:
+                self.stair_box = box
+        self.preview_trip = button(parent, "预览出行", self._preview_trip, LEAF, CARD)
+        self.preview_trip.pack(fill="x", padx=14, pady=10)
+
+    def _draw_trip(self, parent, seat, settings, route):
+        who = f"{seat.upper()} {SEATS[seat]}" if seat in self.daily_seats else "待选助手"
+        self._line(parent, f"骷髅洞穴往返  ·  {who}", True)
+        if settings:
+            plan = ("下至第 4 层，最多下行 3 次、120 秒、36 镐、24 剑。" if settings["mode"] == "delve"
+                    else "长程最多第 30 层、480 秒、120 镐、72 剑。" if settings["mode"]=="expedition"
+                    else "在首层迎战，最多 30 秒、24 剑。")
+            food = "按需吃普通沙拉或野外零食" if settings.get("meal") else "不吃东西"
+            stairs = "限额内可放楼梯" if settings.get("stairs") else "不放楼梯"
+            self._line(parent, f"票价上限 {settings['fare']} 金，0 金只搭免费车。{plan}{food}，{stairs}。")
+            if settings.get("store"):
+                self._line(parent, "房主可在农场普通箱旁按 Ctrl+Shift+F6 授权。出发和回程可存普通材料，勾选进食才可补取沙拉。")
+        if route:
+            self._line(parent, f"目的地 {place(route.get('desert'))}  ·  车票 {route.get('fare', '？')} 金"
+                       f"  ·  本席单笔上限 {route.get('limit', '？')} 金\n{route.get('note') or ''}".rstrip())
+        self._line(parent, "尝试搭巴士往返并回小屋。房主等睡或 22:00 时尝试写日记并就寝，可能覆盖当日日记和计划。"
+                   "分屏停手后怪物仍会攻击，受阻请及时接管。")
+        if self.trip_note:
+            tk.Frame(parent, height=1, bg=LINE).pack(fill="x", padx=15, pady=6)
+            self._line(parent, self.trip_note)
 
     def _draw_orders(self, parent, orders):
         if not orders:
@@ -505,6 +1198,36 @@ class FarmPanel:
             label(parent, title, bold=True, wraplength=235).pack(fill="x", padx=12, pady=(8, 2))
             label(parent, detail, fg=MUTED, wraplength=235).pack(fill="x", padx=12, pady=(0, 10))
             tk.Frame(parent, height=1, bg=LINE).pack(fill="x", padx=12)
+
+    def _draw_advice(self, parent):
+        def note(text, bold=False):
+            label(parent, text, fg=INK if bold else MUTED, bold=bold, wraplength=230).pack(
+                fill="x", padx=14, pady=(2, 5))
+
+        if not self._can_plan():
+            note("连接到农场并恢复派单后，可查看各席的分工建议。")
+            return
+        advice = self.advice
+        if advice and advice.stage in ("consent", "pending"):
+            note(advice.text)
+            if advice.stage == "consent":
+                button(parent, "确认询问一次", lambda: self._request_plan(advice), SUN).pack(fill="x", padx=14, pady=4)
+            button(parent, "取消", self.cancel, PAGE).pack(fill="x", padx=14, pady=4)
+            return
+        note("默认用本地规则。建议仅供参考，请切到对应席位复查并逐项确认。")
+        button(parent, "获取本地建议", self._request_plan, LEAF, CARD).pack(fill="x", padx=14, pady=3)
+        button(parent, "询问模型…", self._model_notice).pack(fill="x", padx=14, pady=(3, 7))
+        if not advice:
+            return
+        note(advice.text)
+        for row in advice.plans:
+            seat = row["seat"]
+            source = {"model": "模型建议", "fallback": "本地备选"}.get(row["source"], "本地规则")
+            tk.Frame(parent, height=1, bg=LINE).pack(fill="x", padx=14, pady=6)
+            note(f"{seat.upper()} · {SEATS[seat]}  ·  {source}", True)
+            note(row["label"] + " · " + row["reason"])
+            button(parent, f"查看 {seat.upper()} 当前操作", lambda s=seat: self._review_seat(advice, s),
+                   PAGE).pack(fill="x", padx=14, pady=3)
 
     def _draw_actions(self, parent, sections, disabled):
         self.rows.clear()
@@ -522,8 +1245,9 @@ class FarmPanel:
                 status.pack(fill="x", padx=15, pady=(0, 6))
                 status.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(210, e.width-8)))
             for action in rows:
+                blocked = disabled or self._running() and action["op"] != "play.stop"
                 item = button(parent, action["label"], lambda a=action: self.choose(a), bg=PAGE, fg=INK,
-                              anchor="w", justify="left", wraplength=430, state="disabled" if disabled else "normal")
+                              anchor="w", justify="left", wraplength=430, state="disabled" if blocked else "normal")
                 item.pack(fill="x", padx=14, pady=3)
                 self.rows.append((action, item))
                 item.bind("<Configure>", lambda e: e.widget.configure(wraplength=max(210, e.width-32)))
@@ -532,7 +1256,7 @@ class FarmPanel:
 def main():
     import farm_actions
     root = tk.Tk()
-    panel = FarmPanel(root, farm_actions)
+    _panel = FarmPanel(root, farm_actions)
     root.mainloop()
 
 

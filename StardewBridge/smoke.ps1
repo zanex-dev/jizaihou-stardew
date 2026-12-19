@@ -46,7 +46,8 @@ namespace StardewModdingAPI {
 namespace StardewValley {
     public class GameLocation:Game1 {}
     public class Game1 {
-        public static Game1 player=new();
+        public static Game1 player=new(), game1=new();
+        public bool IsActiveNoOverlay=true;
         public static Game1 CurrentEvent, currentMinigame;
         public bool isFestival;
         public static Game1 MasterPlayer=new();
@@ -77,8 +78,9 @@ namespace HotkeyTest {
         public void Publish(object frame)=>Frame=System.Text.Json.JsonSerializer.Serialize(frame);
     }
     public static class Actions {
-        public static int Stops;
-        public static bool Fast;
+        public static int Stops,LostFocus,Takeovers;
+        public static void CancelFarmInput(bool manual=true){if(manual)Takeovers++;else LostFocus++;}
+        public static bool Fast, LocalBusy;
         public static void Tick(bool paused){}
         public static void AfterTick(){}
         public static void StopAll(){Stops++;}
@@ -96,6 +98,13 @@ namespace HotkeyTest {
         public void Revoke(){}
         public void Supply(int a,int b,Func<bool> active,Action<string> done)=>done("ok");
     }
+    public class Depot {
+        public bool Valid()=>true;
+        public static Depot Select(int x,int y)=>new Depot();
+        public object Read()=>new {stamp="depot",map="Farm",x=21,y=8};
+        public string Where=>"Farm (21,8)";
+    }
+    public static class FarmRoutine { public static object Read()=>new { crops=new int[0], pets=0 }; }
     public static class FarmPreview { public static object Read()=>new { buildings=new int[0] }; }
     public static class CrabPots {
         public static int Calls;
@@ -134,11 +143,25 @@ $pot = $potFrame | ConvertFrom-Json
 if ([HotkeyTest.CrabPots]::Calls -ne 1 -or $pot.potResult -ne '指定笼 21,8' -or $pot.help.id -ne $p3.help.id) {
     throw 'Shift+F7 target or active ticket changed'
 }
+$permit=$pot.routine.id
+if (!$permit -or !$pot.routine.updated -or $null -eq $pot.routine.farm.crops) {throw 'Missing farm day snapshot'}
 $helper.Press('F7')
+$newPermit=([HotkeyTest.JrpServer]::Frame | ConvertFrom-Json).routine.id
+if (!$newPermit -or $permit -eq $newPermit) {throw 'F7 did not revoke the daily worker session'}
+$helper.DayStarted.Invoke($null,$null)
+if (([HotkeyTest.JrpServer]::Frame | ConvertFrom-Json).routine.id -ne $newPermit) {throw 'Day change lost the farm session'}
 if ([HotkeyTest.Actions]::Stops -ne 1) { throw 'F7 must stop minigame input' }
 if (($null -ne ([HotkeyTest.JrpServer]::Frame | ConvertFrom-Json).help) -or [HotkeyTest.CrabPots]::Calls -ne 1) {
     throw 'F7 did not cancel immediately'
 }
+$helper.UpdateTicking.Invoke($null,$null)
+[StardewValley.Game1]::game1.IsActiveNoOverlay=$false
+$helper.UpdateTicking.Invoke($null,$null)
+[StardewValley.Game1]::game1.IsActiveNoOverlay=$true
+$helper.UpdateTicking.Invoke($null,$null)
+$helper.OneSecondUpdateTicked.Invoke($null,$null)
+if ([HotkeyTest.Actions]::LostFocus -ne 1) {throw 'A focus change must cancel pending shipment inputs'}
+if (([HotkeyTest.JrpServer]::Frame | ConvertFrom-Json).routine.id -eq $newPermit) {throw 'Lost focus between polls did not invalidate the previous grant'}
 $helper.Press('F5')
 if (([HotkeyTest.JrpServer]::Frame | ConvertFrom-Json).help.to -ne 'auto') { throw 'F5 auto' }
 $helper.Press('F5','LeftShift')
@@ -152,6 +175,9 @@ $marker = Join-Path ([IO.Path]::GetTempPath()) "stardew-trio-$($ticket.id)-p3.re
 try {
     [StardewModdingAPI.Context]::IsMainPlayer = $false
     [StardewValley.Game1]::player.Name = 'Codex'
+    $before=[HotkeyTest.Actions]::Takeovers
+    $helper.Press('F5')
+    if ([HotkeyTest.Actions]::Takeovers -ne $before+1) {throw 'Farmhand input failed to cancel pending shipment inputs'}
     $helper.OneSecondUpdateTicked.Invoke($null,$null)
     if ([HotkeyTest.CrabPots]::Calls -ne 1) { throw 'Wrong seat handled the order' }
     [StardewValley.Game1]::player.Name = 'Gemini'
@@ -228,6 +254,24 @@ if ($potItem.Stack -ne 1 -or $placed.help.id -ne $p4.help.id -or $placed.potResu
     throw 'Alt+F5 did not place exactly one crab pot while preserving P4'
 }
 $custom.ReturnedToTitle.Invoke($null,$null)
+$store = [StardewModdingAPI.IModHelper]::new()
+[HotkeyTest.ModEntry]::new().Entry($store)
+$store.Press('F9')
+$bound = [HotkeyTest.JrpServer]::Frame | ConvertFrom-Json
+if ($null -eq $bound.baitChest -or $null -ne $bound.depot) { throw 'F9 must not grant storage' }
+$store.Press('F6','LeftControl','RightShift')
+$bound = [HotkeyTest.JrpServer]::Frame | ConvertFrom-Json
+if ($bound.depot.stamp -ne 'depot' -or $null -eq $bound.baitChest -or $null -ne $bound.help) { throw 'Separate depot hotkey' }
+$store.Press('F6','RightControl','LeftShift')
+$cleared = [HotkeyTest.JrpServer]::Frame | ConvertFrom-Json
+if ($null -ne $cleared.depot -or $null -eq $cleared.baitChest) { throw 'Depot toggle touched bait grant' }
+$store.Press('F6','LeftControl','RightShift')
+$store.Press('F7')
+if ($null -ne ([HotkeyTest.JrpServer]::Frame | ConvertFrom-Json).depot) { throw 'F7 must revoke storage' }
+$store.Press('F6','LeftControl','RightShift')
+$store.ReturnedToTitle.Invoke($null,$null)
+$store.OneSecondUpdateTicked.Invoke($null,$null)
+if ($null -ne ([HotkeyTest.JrpServer]::Frame | ConvertFrom-Json).depot) { throw 'Title must revoke storage' }
 Write-Output 'Simulated hotkeys and reset passed.'
 $null = [Reflection.Assembly]::LoadFrom($dll)
 $server = [StardewBridge.JrpServer]::new()

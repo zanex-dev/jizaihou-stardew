@@ -35,12 +35,15 @@ internal sealed class Booths
     // 仅在 UpdateTicking 改本分屏的当帧鼠标样本，在 UpdateTicked 归还。
     // 不移动系统指针，不替换 Game1.input，不向其他屏幕或下一帧排队发送按键。
     private static readonly Dictionary<object, (MouseState raw, MouseState sent)> samples = new();
+    private static readonly Dictionary<object, KeyboardState> moves = new();
+    private static PropertyInfo Keyboard => Game1.input?.GetType().GetProperty("KeyboardState");
     private static PropertyInfo Mouse => Game1.input?.GetType().GetProperty("MouseState");
     private static bool InputIdle() => Mouse is { CanWrite: true } m && m.PropertyType == typeof(MouseState)
         && Game1.input.GetMouseState().LeftButton == ButtonState.Released
         && Game1.input.GetMouseState().RightButton == ButtonState.Released
         && !Game1.IsChatting && Game1.textEntry == null;
-    private static bool Available() => InputIdle() && !Game1.IsFading();
+    private static bool Fading() => Game1.currentMinigame is Darts ? Admission.IsTransitioning() : Game1.IsFading();
+    private static bool Available() => InputIdle() && !Fading();
 
     private static bool Cursor(Vector2? position, bool down)
     {
@@ -63,6 +66,48 @@ internal sealed class Booths
         var input = Game1.input;
         if (input != null && samples.Remove(input, out var sample) && input.GetMouseState() == sample.sent)
             Mouse.SetValue(input, sample.raw);
+        if (input != null && moves.Remove(input, out var move) && input.GetKeyboardState() == move)
+            Keyboard.SetValue(input, default(KeyboardState));
+    }
+
+    internal static bool CanMoveInput(bool allowFade = false)
+    {
+        if (!InputIdle() || !allowFade && Fading() || Keyboard is not { CanWrite:true } keyboard || keyboard.PropertyType != typeof(KeyboardState) ||
+            Game1.input.GetKeyboardState().GetPressedKeyCount() != 0) return false;
+        var pad = Game1.input.GetGamePadState();
+        return pad.Buttons == default && pad.DPad == default && pad.ThumbSticks.Left.LengthSquared() <= 0.04f &&
+            pad.ThumbSticks.Right.LengthSquared() <= 0.04f && pad.Triggers.Left <= 0.2f && pad.Triggers.Right <= 0.2f;
+    }
+
+    internal static bool HoldMove(int direction)
+    {
+        if (!CanMoveInput()) return false;
+        var key = MoveKey(direction);
+        if (key == Keys.None) return false;
+        var sent = new KeyboardState(key);
+        Keyboard.SetValue(Game1.input, sent);
+        moves[Game1.input] = sent;
+        return true;
+    }
+
+    // 出货箱的原版 doAction 只接受刚按下的交互键。仅在本次调用里提供右键样本。
+    internal static bool OpenBin(StardewValley.Buildings.ShippingBin bin, Vector2 tile)
+    {
+        if (!CanMoveInput()) return false;
+        var input = Game1.input;
+        var property = Mouse;
+        var raw = input.GetMouseState();
+        var sent = new MouseState(raw.X, raw.Y, raw.ScrollWheelValue, raw.LeftButton,
+            raw.MiddleButton, ButtonState.Pressed, raw.XButton1, raw.XButton2);
+        try
+        {
+            property.SetValue(input, sent);
+            return bin.doAction(tile, Game1.player);
+        }
+        finally
+        {
+            if (input.GetMouseState() == sent) property.SetValue(input, raw);
+        }
     }
 
     internal static bool HoldLeft() => Cursor(null, true);
@@ -86,20 +131,13 @@ internal sealed class Booths
         var actor = Game1.player;
         var prizes = new List<object>();
         // 1.6.15 的抓娃娃机在领奖菜单关闭前一直处于转场状态。这里只点击已核过来源的菜单格。
-        bool ready = menu.GetType() == typeof(ItemGrabMenu) && menu.GetChildMenu() == null && menu.heldItem == null
-            && !menu.shippingBin && !menu.reverseGrab && menu.showReceivingMenu && !menu.destroyItemOnClick
-            && menu.behaviorFunction == null && menu.behaviorOnItemGrab == null && InputIdle();
         for (int i = 0; i < grid.actualInventory.Count; i++)
         {
             var item = grid.actualInventory[i];
             if (item == null) continue;
             prizes.Add(new { slot = i, name = item.DisplayName, id = item.QualifiedItemId, count = item.Stack });
             // 只领单件。菜单里的配方、特殊消费品等由本人处理。
-            if (!ready || item.Stack != 1 || item.IsRecipe || i >= grid.inventory.Count ||
-                item.QualifiedItemId is "(O)326" or "(O)102" or "(O)434" ||
-                !actor.couldInventoryAcceptThisItem(item)) continue;
-            var p = grid.inventory[i].bounds.Center;
-            if (grid.getInventoryPositionOfClick(p.X, p.Y) != i || menu.inventory.getInventoryPositionOfClick(p.X, p.Y) >= 0) continue;
+            if (item.Stack != 1 || !CanClaim(menu, i)) continue;
             string key = $"{actor.UniqueMultiplayerID}/{RuntimeHelpers.GetHashCode(menu)}/{RuntimeHelpers.GetHashCode(item)}/{item.QualifiedItemId}/{item.Quality}";
             actions.Add(new("booth.claim", $"领取第 {i + 1} 格 · {item.DisplayName} ×1", new(key, i)));
         }
@@ -109,12 +147,26 @@ internal sealed class Booths
         return new { status, phase = "Rewards", prizes, actions };
     }
 
-    private static string Claim(ItemGrabMenu menu, int slot)
+    internal static bool CanClaim(ItemGrabMenu menu, int slot)
+    {
+        var grid = menu.ItemsToGrabMenu;
+        var item = grid.actualInventory[slot];
+        if (menu.GetType() != typeof(ItemGrabMenu) || menu.GetChildMenu() != null || menu.heldItem != null
+            || menu.shippingBin || menu.reverseGrab || !menu.showReceivingMenu || menu.destroyItemOnClick
+            || menu.behaviorFunction != null || menu.behaviorOnItemGrab != null || !InputIdle()
+            || item == null || item.Stack <= 0 || item.IsRecipe || slot >= grid.inventory.Count
+            || item.QualifiedItemId is "(O)326" or "(O)102" or "(O)434"
+            || !Game1.player.couldInventoryAcceptThisItem(item)) return false;
+        var p = grid.inventory[slot].bounds.Center;
+        return grid.getInventoryPositionOfClick(p.X, p.Y) == slot && menu.inventory.getInventoryPositionOfClick(p.X, p.Y) < 0;
+    }
+
+    internal static string Claim(ItemGrabMenu menu, int slot)
     {
         var grid = menu.ItemsToGrabMenu;
         var item = grid.actualInventory[slot];
         string id = item.QualifiedItemId, name = item.DisplayName;
-        int quality = item.Quality;
+        int quality = item.Quality, count = item.Stack;
         int Stock()
         {
             int total = 0;
@@ -126,8 +178,8 @@ internal sealed class Booths
         var p = grid.inventory[slot].bounds.Center;
         menu.receiveLeftClick(p.X, p.Y, true);
         int after = Stock();
-        return grid.actualInventory[slot] == null && menu.heldItem == null && after == before + 1
-            ? $"已领取 {name} ×1，背包同品质合计 {after} 件"
+        return grid.actualInventory[slot] == null && menu.heldItem == null && after == before + count
+            ? $"已领取 {name} ×{count}，背包同品质合计 {after} 件"
             : "未确认领取，请先检查领奖栏、手持物和背包，不要重复提交";
     }
 
@@ -140,7 +192,7 @@ internal sealed class Booths
             return Rewards(rewards, actions);
         if (game is not (Darts or CraneGame or TargetGame or FishingGame)) return null;
         bool fishingBar = game is FishingGame && menu is BobberBar;
-        bool ready = !Busy && (menu == null || fishingBar) && Available();
+        bool ready = !Busy && (menu == null || fishingBar || Admission.InExitDialogue(game)) && CanMoveInput();
         string suffix = Busy ? " · 正在操作" : ready ? "" : " · 暂不可操作，请检查菜单和按键";
         string key = $"{Game1.player.UniqueMultiplayerID}/{RuntimeHelpers.GetHashCode(game)}";
         void Add(string name, string label, int n = 0) =>
@@ -307,9 +359,9 @@ internal sealed class Booths
     public void Tick()
     {
         if (!Busy) return;
-        if (Game1.currentMinigame != active || Game1.player != owner || owner.TemporaryItem != tool || !Available() ||
-            Game1.input.GetKeyboardState().GetPressedKeyCount() != 0 || Game1.input.GetGamePadState().Buttons != default ||
-            (Game1.activeClickableMenu != null && !(active is FishingGame && Game1.activeClickableMenu is BobberBar)))
+        if (Game1.currentMinigame != active || Game1.player != owner || owner.TemporaryItem != tool || !CanMoveInput() ||
+            (Game1.activeClickableMenu != null && !(active is FishingGame && Game1.activeClickableMenu is BobberBar)
+                && !Admission.InExitDialogue(active)))
         { Stop(); return; }
         ++frame;
         bool more = active switch

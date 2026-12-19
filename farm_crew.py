@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from threading import Lock
 import time
 
 from farm_models import decide, MODELS
@@ -31,8 +32,12 @@ REASONS = {"walk_to": "Get to the next spot", "travel_to": "Head to my destinati
            "harvest": "Collect what is ready", "fish": "Try fishing", "rest": "Recover energy"}
 
 
+# Windows 下多个分屏同时追加可能覆盖同一行。锁只覆盖本进程写日志，不阻塞游戏动作。
+_LOG_LOCK = Lock()
+
+
 def log(seat, line):
-    with (ROOT / "crew.log").open("a", encoding="utf8") as out:
+    with _LOG_LOCK, (ROOT / "crew.log").open("a", encoding="utf8") as out:
         print(time.strftime("%Y-%m-%d %H:%M:%S"), seat, line, file=out)
 
 
@@ -106,7 +111,7 @@ def call(seat, tool, /, *, catalog=None, **args):
     ok = not result.get("isError") and not text.startswith("[")
     if tool not in {"look", "inventory", "status"}:
         log(seat, tool + (" ok" if ok else " failed") +
-            ("" if tool in {"say", "journal", "talk_to"} else " " + text.split("\n")[0][:105]))
+            ("" if tool in {"say", "journal", "talk_to", "respond"} else " " + text.split("\n")[0][:105]))
     return text, ok
 
 
@@ -215,7 +220,7 @@ def check(seat=None, *, wait=True):
     raise SystemExit
 
 
-def work_tiles(seat, action, tiles, *, catalog=None, day=None, handoff=None):
+def work_tiles(seat, action, tiles, *, catalog=None, day=None, handoff=None, authorized=None):
     """调用方持有 crew.lock。只交接确定没做的格，回执不明的格单列。"""
     name = {"water": "use_tool", "harvest": "harvest"}[action]
     payload = {"tiles": tiles}
@@ -256,6 +261,9 @@ def work_tiles(seat, action, tiles, *, catalog=None, day=None, handoff=None):
             energy = me.get("energy")
             if type(energy) not in (int, float) or energy <= 2:
                 result["reason"] = "体力不足或读数不可用"
+                break
+            if authorized is not None and authorized() is not True:
+                result["reason"] = "本格派工已撤销或田况有变化"
                 break
         except SystemExit:
             result["reason"] = "已停止或存档、角色不匹配"

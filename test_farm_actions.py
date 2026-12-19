@@ -1,11 +1,15 @@
 """原生菜单选择只允许使用当前游戏端发给该席位的按钮。"""
 import json
+from io import StringIO
 from pathlib import Path
+from subprocess import TimeoutExpired
 from tempfile import TemporaryDirectory
+from threading import Barrier
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import farm_actions as a
+import farm_models
 
 
 class TestActions(unittest.TestCase):
@@ -69,3 +73,195 @@ class TestActions(unittest.TestCase):
         with patch.object(a.time,"sleep",side_effect=tick), self.assertRaisesRegex(RuntimeError, "未收到"):
             a.submit("p2","a",True,read=self.read)
         self.assertTrue(self.path.is_file())
+
+
+class FestivalPlanTest(unittest.TestCase):
+    def setUp(self):
+        helpers = {s: "私密角色" + s for s in ("p2", "p3", "p4")}
+        self.enterContext(patch.multiple(a.crew, SAVE="私密存档", HOST="私密房主", SEATS=helpers))
+        self.enterContext(patch.object(a, "SEATS", ("p1", *helpers)))
+        self.players = {}
+        self.frame = dict(save=a.crew.SAVE, paused=False,
+                          control=dict(session="私密会话", players=self.players))
+        self.read = Mock(return_value=self.frame)
+        self.ask = self.enterContext(patch.object(farm_models, "ask", side_effect=AssertionError("unexpected model")))
+        for module, name in ((a, "_host"), (a, "submit"), (a, "festival"), (a.crew, "call")):
+            self.enterContext(patch.object(module, name, side_effect=AssertionError(name)))
+        self.at("p1")
+
+    def at(self, s, *ops, **metrics):
+        buttons = [dict(id="私密按钮", op="festival."+op, label="现场文案"+op, confirm=True) for op in ops]
+        panel = dict(phase="DesertFestival", status="私密对白", **metrics)
+        self.players[s] = dict(name=a.crew.HOST if s=="p1" else a.crew.SEATS[s], map="私密地图", buttons=buttons,
+                               panels=dict(festival=panel), focused=False, busy=False)
+        return self.players[s]
+
+    def plan(self, models=False, seat="p1"):
+        return a.plan_festival(seat, use_models=models, read=self.read)["plans"]
+
+    def test_one_snapshot_unique_team_job_and_local_alternative(self):
+        self.at("p2","challenge","cast")
+        self.at("p3","challenge","booth")
+        self.at("p4","cast")["map"]="Elsewhere"
+        result=a.plan_festival(read=self.read)
+        self.read.assert_called_once_with()
+        self.assertEqual((result["session"],result["map"],result["phase"]),("私密会话","私密地图","DesertFestival"))
+        rows=result["plans"]
+        self.assertEqual([p["seat"] for p in rows], ["p2","p3","p4"])
+        self.assertEqual([p["op"] for p in rows], ["festival.challenge","festival.booth",None])
+        self.assertEqual(rows[1]["label"],self.players["p3"]["buttons"][1]["label"])
+        self.assertEqual(rows[2]["label"],"留守")
+        self.assertNotIn("私密按钮",json.dumps(result,ensure_ascii=False))
+        self.assertTrue(all(set(p)=={"op","seat","label","source","reason"} and p["reason"] for p in rows))
+        self.ask.assert_not_called()
+
+    def test_assistant_reference_and_parallel_personal_tasks(self):
+        self.at("p2","cast")["map"]="Beach"
+        self.at("p3","cast")["map"]="Beach"
+        self.at("p4","cast")["map"]="Beach"
+        for s in ("p2","p3","p4"):
+            self.players[s]["festival"]=dict(id="festival_winter8",control="iceFishing",free=True)
+            self.players[s]["panels"]["festival"]["phase"]="iceFishing"
+        self.players["p4"]["festival"]["control"]="iceFestival"
+        self.assertEqual([r["op"] for r in self.plan(seat="p2")],["festival.cast","festival.cast",None])
+        self.players["p2"]["busy"]=True
+        self.players["p3"]["minigame"]="Darts"
+        self.assertFalse(any(r["op"] for r in self.plan(True,"p2")))
+
+    def test_no_automatic_spending_exit_or_unverified_buttons(self):
+        self.at("p2","leave","buy","buyTokens","fortune","私密伪造")
+        self.at("p3","cast")["buttons"][0]["confirm"]=False
+        self.at("p4","cast")["name"]="wrong"
+        self.assertEqual([r["op"] for r in self.plan(True)], [None,None])
+        self.frame["paused"]=True
+        self.at("p2","quest")
+        self.assertFalse(any(r["op"] for r in self.plan(True)))
+        self.assertRaises(ValueError,self.plan,1)
+        self.frame["save"]="wrong"
+        self.assertRaises(RuntimeError,self.plan,True)
+        self.ask.assert_not_called()
+
+    def test_same_layer_cover_and_urgent_survival_never_wait_for_models(self):
+        self.at("p1",level=5,health=100,maxHealth=100)
+        self.at("p2","expedition","guard","heal","retreat",level=5,health=39,maxHealth=100,threat=True)
+        for s in ("p3","p4"):
+            row=self.at(s,"cover","guard","delve",level=5,health=100,maxHealth=100)
+            row["panels"]["festival"]["actions"]=[dict(op="festival.cover", label="现场文案cover",
+                                                        args=dict(coverSeat="p2", key="私密操作"))]
+        plans=self.plan(True)
+        self.assertEqual([r["op"] for r in plans],["festival.retreat","festival.cover","festival.guard"])
+        self.players["p2"]["panels"]["festival"]["health"]=90
+        self.players["p3"]["busy"]=True
+        self.players["p3"]["panels"]["festival"]["run"]=dict(op="cover",coverSeat="p2")
+        self.assertEqual([r["op"] for r in self.plan(True)],["festival.guard",None,"festival.guard"])
+        self.players["p4"]["panels"]["festival"]["level"]=4
+        self.assertIsNone(self.plan(True)[-1]["op"])
+        self.players["p2"]["panels"]["festival"].update(threat=False,health=48)
+        self.assertEqual(self.plan(True)[0]["op"],"festival.heal")
+        self.players["p2"]["buttons"]=[b for b in self.players["p2"]["buttons"] if b["op"]!="festival.heal"]
+        self.assertEqual(self.plan(True)[0]["op"],"festival.retreat")
+        self.ask.assert_not_called()
+
+    def test_matching_cover_for_two_teammates_and_no_cycles(self):
+        for s in ("p1","p2","p3","p4"):
+            self.at(s,"delve","expedition",level=7,health=100,maxHealth=100)
+        for s in ("p3","p4"):
+            view=self.players[s]
+            panel=view["panels"]["festival"]
+            panel["actions"]=[]
+            for target in ("p1","p2"):
+                button=dict(op="festival.cover",label=f"掩护 {target}",confirm=True)
+                view["buttons"].append(dict(button,id="私密按钮"))
+                panel["actions"].append(dict(button,args={"coverSeat":target}))
+        rows=self.plan()
+        self.assertEqual([p["op"] for p in rows],["festival.delve","festival.cover",None])
+        self.assertEqual(rows[1]["label"],"掩护 p2")
+        self.players["p3"]["panels"]["festival"]["allies"]=[
+            dict(seat="p1",health=36,maxHealth=100),dict(seat="p2",threat=True)]
+        self.players["p2"]["buttons"].append(dict(op="festival.guard",label="迎战",confirm=True))
+        rows=self.plan(True)
+        self.assertEqual([p["label"] for p in rows],["迎战","掩护 p1","掩护 p2"])
+        self.ask.assert_not_called()
+
+    def test_one_lead_one_guard_and_no_assumed_entry(self):
+        for s in ("p1","p2","p3","p4"):
+            self.at(s,"enterguard","enterdelve","enterexpedition")["panels"]["festival"]["phase"]="SkullCave"
+        plans=self.plan()
+        self.assertEqual([p["op"] for p in plans],["festival.enterdelve","festival.enterguard",None])
+        self.assertIn("先行",plans[0]["reason"])
+        self.assertIn("警戒",plans[1]["reason"])
+        self.ask.side_effect=None
+        self.ask.return_value=({"choice":"festival.enterexpedition","text":""},"")
+        self.assertEqual([p["op"] for p in self.plan(True)],["festival.enterexpedition","festival.enterguard",None])
+        for s in ("p3","p4"):
+            self.players[s]["buttons"]=[self.players[s]["buttons"][1]]
+        self.assertEqual([p["op"] for p in self.plan()],["festival.enterdelve",None,None])
+
+    def test_supporter_before_miner_and_unavailable_support(self):
+        self.at("p1",level=3)
+        helper=self.at("p2","cover","guard",level=3)
+        self.at("p3","delve","guard",level=3)
+        panel=helper["panels"]["festival"]
+        panel["actions"]=[dict(op="festival.cover",label="现场文案cover",args={"coverSeat":"p3"})]
+        self.assertEqual([p["op"] for p in self.plan()],["festival.cover","festival.delve"])
+        panel["actions"][0]["args"]["coverSeat"]="p4"
+        self.assertEqual([p["op"] for p in self.plan()],["festival.guard","festival.delve"])
+        self.players["p3"]["busy"]=True
+        self.players["p3"]["panels"]["festival"]["run"]=dict(op="guard")
+        self.assertEqual(self.plan(True)[0]["op"],"festival.guard")
+        self.ask.assert_not_called()
+
+    def test_model_may_choose_long_trip_but_not_its_cost_variant(self):
+        for s in ("p1","p2"):
+            self.at(s,"enterdelve","enterexpedition")["panels"]["festival"]["phase"]="SkullCave"
+        self.players["p2"]["buttons"].append(dict(op="festival.enterexpedition",label="用楼梯",confirm=True))
+        self.ask.side_effect=None
+        self.ask.return_value=({"choice":"festival.enterexpedition","text":"用楼梯"},"")
+        self.assertEqual(self.plan(True)[0]["label"],"现场文案enterexpedition")
+        self.players["p2"]["panels"]["festival"]["health"]=50
+        self.players["p2"]["panels"]["festival"]["maxHealth"]=100
+        self.assertIsNone(self.plan(True)[0]["op"])
+        self.ask.assert_called_once()
+
+    def test_models_parallel_enum_only_no_foreign_text_and_conflict(self):
+        self.at("p2","cast","challenge","私密伪造",score=2)
+        self.at("p3","quest","challenge",score="私密伪造")
+        gate=Barrier(2,timeout=3)
+        def request(seat,prompt,schema):
+            gate.wait()
+            self.assertNotIn("私密",prompt+json.dumps(schema,ensure_ascii=False))
+            self.assertNotIn("现场文案",prompt)
+            self.assertIn("festival.challenge",schema["properties"]["choice"]["enum"])
+            return {"choice":"festival.challenge","text":"私密模型回复"},"私密会话"
+        self.ask.side_effect=request
+        rows=self.plan(True)
+        self.assertEqual(self.ask.call_count,2)
+        self.assertEqual([p["op"] for p in rows],["festival.challenge","festival.quest"])
+        self.assertEqual(rows[0]["source"],"model")
+        self.assertNotIn("私密",json.dumps(rows,ensure_ascii=False))
+
+    def test_backend_error_invalid_op_and_voluntary_wait(self):
+        for s in ("p2","p3","p4"):
+            self.at(s,"cast")
+        def response(seat,*_):
+            if seat=="p2":
+                raise TimeoutExpired("私密命令",85)
+            return {"choice":"festival.buy" if seat=="p3" else "stay","text":"私密内容"},""
+        self.ask.side_effect=response
+        result=a.plan_festival(use_models=True,read=self.read)
+        self.assertEqual([(p["source"],p["op"]) for p in result["plans"]],
+                         [("fallback","festival.cast"),("fallback","festival.cast"),("model",None)])
+        self.assertNotIn("私密",json.dumps(result["plans"],ensure_ascii=False))
+        self.assertIn("本地",result["status"])
+
+    def test_read_only_cli(self):
+        with patch.object(a,"plan_festival",return_value={"plans":[]}) as plan, patch("sys.stdout",new=StringIO()):
+            with patch("sys.argv",["farm_actions.py","p2","--plan","--models"]):
+                a.main()
+            plan.assert_called_once_with("p2",use_models=True)
+            plan.reset_mock()
+            for flags in (["--models"],["--plan","--confirm"],["p2","id","--plan"],
+                          ["--plan","--festival","start"],["--plan","--eggs","3"],["--plan","--mod"]):
+                with patch("sys.argv",["farm_actions.py",*flags]),patch("sys.stderr",new=StringIO()),self.assertRaises(SystemExit):
+                    a.main()
+            plan.assert_not_called()

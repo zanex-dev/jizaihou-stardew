@@ -201,6 +201,152 @@ class TeamTest(unittest.TestCase):
         self.assertEqual((result["status"], result["text"]), ("unknown", reply))
         self.assertEqual(sum(t == "ship" for _, t, _ in self.actions), 1)
 
+    def ship_harvest(self, **opts):
+        args = dict(day=3, stamp="fresh", local_stamp="seat", keep=4, catalog=self.catalog, authorized=lambda: True)
+        return tasks.ship_locked("p3", "(O)24", 2, **{**args, **opts})
+
+    def bin_offer(self, ready=True):
+        row = dict(slot=3, id="(O)24", name="Parsnip", displayName="Parsnip", quality=0, count=6,
+                   stamp="fresh", safe=True)
+        self.bags["p3"].append(row)
+        self.stale_walk = 0
+        self.pending_receipt = None
+        self.delivery = []
+        self.adjacent = ready
+        self.ship_result = None
+        self.emit = None
+        self.last = None
+
+        def view(seat):
+            self.assertEqual(seat, "p3")
+            buttons = []
+            if self.stale_walk:
+                self.stale_walk -= 1
+            elif not self.adjacent:
+                buttons.append(dict(id="walk", op="ship.walk", confirm=True))
+            else:
+                for n in {1, row["count"]}:
+                    shipment = dict(id=row["id"], slot=row["slot"], stamp="seat", count=row["count"])
+                    buttons.append(dict(id=str(n), op="ship.send", confirm=True, shipment=dict(shipment, quantity=n)))
+            return dict(session="day3", map="Farm", buttons=buttons, busy=False, focused=True, stopped=self.last, receipt=self.pending_receipt,
+                        panels={"ship":dict(adjacent=self.adjacent, busy=False)})
+
+        def submit(seat, token, confirmed, **kwargs):
+            self.assertEqual(seat, "p3")
+            self.assertTrue(confirmed)
+            self.delivery.append(token)
+            if token == "walk":
+                if self.ship_result is None:
+                    self.adjacent = True
+                    self.last = "已到出货箱旁"
+                self.pending_receipt = dict(request="r",result=self.ship_result or "已开始走向出货箱")
+                return self.pending_receipt
+            if self.emit:
+                self.emit()
+            else:
+                row["count"] -= int(token)
+                if not row["count"]:
+                    self.bags["p3"].remove(row)
+            self.stale_walk = 2
+            self.pending_receipt = dict(request="sale"+str(row["count"]),result=self.ship_result or "已核实出货 ×" + token)
+            return self.pending_receipt
+
+        self.enterContext(patch("farm_actions.list_actions", side_effect=view))
+        self.enterContext(patch("farm_actions.submit", side_effect=submit))
+        return row
+
+    def test_ship_locked_verifies_exact_single_harvest_and_delta(self):
+        row = self.bin_offer(False)
+        self.stale_walk = 2
+        checks = []
+
+        def authorized():
+            checks.append(row["count"])
+            return True
+
+        with crew.control_lock():
+            self.assertEqual(self.ship_harvest(authorized=authorized), 2)
+        self.assertEqual(row["count"], 4)
+        self.assertTrue({6,5,4}.issubset(checks))
+        self.assertEqual(self.delivery, ["walk", "1", "1"])
+        self.assertEqual([t for _, t, _ in self.actions if t != "inventory"], [])
+
+    def test_stop_after_walk_receipt_only_cancels_same_trip(self):
+        self.bin_offer(False)
+        for owner in ("ours","later"):
+            calls = []
+            def live(s):
+                if not calls:
+                    return dict(session="day3", map="Farm", buttons=[dict(id="start",op="ship.walk",confirm=True)],
+                                busy=False, focused=True, panels={"ship":dict(adjacent=False)})
+                opts = [dict(id="stop",op="play.stop")] if live.ready else []
+                live.ready = True
+                return dict(session="day3", shipping=True, buttons=opts, receipt=dict(request=owner))
+            live.ready = False
+            def press(s, token, confirmed=False):
+                calls.append(token)
+                if token == "start":
+                    self.assertTrue(confirmed)
+                return dict(request="ours", result="已开始走向出货箱")
+            with patch("farm_actions.list_actions",side_effect=live), patch("farm_actions.submit",side_effect=press):
+                with self.assertRaises(RuntimeError):
+                    self.ship_harvest(authorized=lambda: not calls)
+            self.assertEqual(calls, ["start","stop"] if owner=="ours" else ["start"])
+
+    def test_whole_harvest_one_click(self):
+        row = self.bin_offer()
+        row["count"] = 2
+        self.assertEqual(self.ship_harvest(keep=0), 2)
+        self.assertEqual(self.delivery, ["2"])
+        self.assertNotIn(row, self.bags["p3"])
+
+    def test_missed_bin_has_zero_delta_only_with_identical_inventory(self):
+        row = self.bin_offer(False)
+        self.ship_result = "无路到出货箱"
+        self.assertEqual(self.ship_harvest(), 0)
+        self.assertEqual(self.delivery, ["walk"])
+        self.assertEqual(row["count"], 6)
+        self.assertFalse(any(t == "ship" for _, t, _ in self.actions))
+
+    def test_ship_locked_never_sends_unapproved_or_ambiguous_stack(self):
+        row = self.bin_offer()
+        for changes in (dict(quality=1), dict(stamp="other"), dict(safe=False), dict(count=5),dict(count=7)):
+            with patch.dict(row, changes), self.assertRaises(RuntimeError):
+                self.ship_harvest()
+        for opts in (dict(authorized=lambda:False), dict(day=2), dict(stamp=""), dict(local_stamp="other")):
+            with self.assertRaises(RuntimeError):
+                self.ship_harvest(**opts)
+        self.bags["p3"].append(dict(row, slot=5))
+        with self.assertRaises(RuntimeError):
+            self.ship_harvest()
+        self.assertFalse(any(t == "ship" for _, t, _ in self.actions))
+        self.assertFalse(self.delivery)
+
+    def test_ship_locked_unknown_delta_or_revocation_stops_without_retry(self):
+        row = self.bin_offer()
+        self.emit = lambda: None
+        with self.assertRaises(RuntimeError):
+            self.ship_harvest()
+        self.emit = None
+        with self.assertRaises(RuntimeError):
+            self.ship_harvest(authorized=lambda: row["count"] == 6)
+        self.assertEqual(self.delivery, ["1", "1"])
+        self.assertEqual(row["count"], 5)
+        self.assertFalse(any(t == "ship" for _, t, _ in self.actions))
+
+    def test_shipment_swapped_stack_and_unknown_receipt_stop_partial_sale(self):
+        row = self.bin_offer()
+        self.emit = lambda: row.update(count=5, stamp="other")
+        with self.assertRaises(RuntimeError):
+            self.ship_harvest()
+        self.assertEqual(self.delivery, ["1"])
+        row.update(count=6, stamp="fresh")
+        self.emit = None
+        self.ship_result = "未能核实"
+        with self.assertRaises(RuntimeError):
+            self.ship_harvest()
+        self.assertEqual(self.delivery, ["1", "1"])
+
     def test_take_by_exact_name_quality_and_count_opens_chest_only_once(self):
         def chest(seat, args):
             if args["action"] == "all":
@@ -304,7 +450,19 @@ class TeamTest(unittest.TestCase):
         self.assertFalse(any(t == "craft" and a.get("recipe") for _, t, a in self.actions))
 
     def test_both_farmhands_gather_using_separate_calls(self):
-        together = Barrier(2, timeout=2)
+        with patch.dict(crew.SEATS, {s:crew.SEATS[s] for s in ("p2","p3")}, clear=True):
+            self._gather_concurrently(["p2","p3"])
+
+    def test_four_screen_gather_uses_three_independent_calls(self):
+        name = crew.SEATS.get("p4", "P4")
+        if "p4" not in self.players:
+            self.players["p4"] = dict(name=name, energy=20, location="Farm", tile=[5,7])
+            self.state["players"].append(dict(id="p4", active=True, state=self.players["p4"]))
+        with patch.dict(crew.SEATS, {"p4":name}), patch.dict(crew.PLOTS, {"p4":(29,11,34,15)}):
+            self._gather_concurrently(["p2","p3","p4"])
+
+    def _gather_concurrently(self, seats):
+        together = Barrier(len(seats), timeout=2)
 
         def walk(seat, args):
             together.wait()
@@ -313,8 +471,9 @@ class TeamTest(unittest.TestCase):
 
         self.replies["walk_to"] = walk
         result = tasks.gather()
-        self.assertEqual([result[k]["status"] for k in crew.SEATS], ["arrived", "arrived"])
-        self.assertCountEqual([seat for seat, t, _ in self.actions if t == "walk_to"], ["p2", "p3"])
+        self.assertCountEqual(result, seats)
+        self.assertEqual([result[k]["status"] for k in seats], ["arrived"]*len(seats))
+        self.assertCountEqual([seat for seat, t, _ in self.actions if t == "walk_to"], seats)
 
     def test_follow_stops_on_map_change_and_does_not_claim_success(self):
         def walk(seat, args):

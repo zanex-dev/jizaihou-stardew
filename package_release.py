@@ -11,17 +11,18 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "StardewBridge" / "dist"
-VERSION = "0.5.0"
+VERSION = "0.7.0"
 MOD = f"StardewBridge-{VERSION}.zip"
 HOST_VERSION = "1.1.0"
 HOST_ADDON = f"可选/HostView-{HOST_VERSION}.zip"
-EXTRAS = ("先看这里.md", "星露谷求助.md", "INSTALL.md", "PLAYER_GUIDE.md",
+EXTRAS = ("先看这里.md", "星露谷求助.md", "INSTALL.md", "PLAYER_GUIDE.md", "MINING.md",
           "install.ps1", "farm_seats.example.json", "可选/双Codex与Gemini.json", "LICENSE")
 TITLE = f"星露谷协作-{VERSION}"
 # GitHub 会从附件文件名中去掉中文，校验清单需要使用实际下载名。包内目录保留中文。
 DOWNLOAD = f"jizaihou-stardew-{VERSION}-Windows.zip"
 CONTROLLERS = (
-    "farm_actions.py", "farm_arrival.py", "farm_crew.py", "farm_help.py",
+    "farm_actions.py", "farm_arrival.py", "farm_crew.py", "farm_daily.py", "farm_expedition.py", "farm_growing.py",
+    "farm_life.py", "farm_goals.py", "farm_autonomy.py", "farm_story.py", "farm_outfit.py", "farm_schedule.py", "farm_help.py",
     "farm_models.py", "farm_night.py", "farm_panel.py", "farm_permissions.py",
     "farm_pot_order.py", "farm_seats.py", "farm_supplies.py", "farm_tasks.py", "stardew_plugin.py",
 )
@@ -56,8 +57,9 @@ def archive(files):
     return buffer.getvalue()
 
 
-def mod_archive(folder, name, unique_id, version):
+def mod_archive(folder, name, unique_id, version, license_bytes):
     files = {f"{name}/{item}": (folder / item).read_bytes() for item in ("manifest.json", f"{name}.dll")}
+    files[f"{name}/LICENSE"] = license_bytes
     info = json.loads(files[f"{name}/manifest.json"].decode("utf-8-sig"))
     if (info.get("Version") != version or info.get("UniqueID") != unique_id
             or info.get("EntryDll") != f"{name}.dll" or not files[f"{name}/{name}.dll"].startswith(b"MZ")):
@@ -69,8 +71,9 @@ def build(output):
     files = {name: controller(name) for name in CONTROLLERS}
     files.update({name: (ROOT / name).read_bytes() for name in EXTRAS})
     files[f"StardewBridge/dist/{MOD}"] = mod_archive(
-        DIST / "StardewBridge", "StardewBridge", "ZanexDev.StardewBridge", VERSION)
-    files[HOST_ADDON] = mod_archive(ROOT / "HostView", "HostView", "StardewTrio.HostView", HOST_VERSION)
+        DIST / "StardewBridge", "StardewBridge", "ZanexDev.StardewBridge", VERSION, files["LICENSE"])
+    files[HOST_ADDON] = mod_archive(
+        ROOT / "HostView", "HostView", "StardewTrio.HostView", HOST_VERSION, files["LICENSE"])
     bundle = archive({f"{TITLE}/{name}": data for name, data in files.items()})
     checksum = f"{sha256(bundle).hexdigest()}  {DOWNLOAD}\n"
     output.mkdir(parents=True, exist_ok=True)

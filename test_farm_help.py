@@ -90,7 +90,13 @@ class HelpTest(unittest.TestCase):
         self.assertEqual(archived.read_text(encoding="utf8"), "previous stop")
 
     def test_farm_and_unload(self):
-        self.assertEqual(len(self.dispatch("stardew.farm")["players"]), 3)
+        with patch.object(crew, "SEATS", {"p2": "A", "p3": "B"}):
+            self.assertEqual(len(self.dispatch("stardew.farm")["players"]), 3)
+        with patch.object(crew, "SEATS", {"p2": "A", "p3": "B", "p4": "C"}):
+            players = self.dispatch("stardew.farm")["players"]
+            self.assertEqual(len(players), 4)
+            self.assertEqual([(p["id"], p["state"]["name"]) for p in players],
+                             [("p1","host"), ("p2","A"), ("p3","B"), ("p4","C")])
         self.assertTrue(self.kernel.unload_plugin("stardew"))
         self.assertFalse(self.kernel.commands.list_commands())
 
