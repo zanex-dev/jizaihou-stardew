@@ -7,7 +7,7 @@ $root = (Get-Item -LiteralPath $Game -ErrorAction Stop).FullName
 $mods = Join-Path $root 'Mods'
 $target = Join-Path $mods 'StardewBridge'
 $versions = Join-Path $root '_versions'
-$bridgeVersion = '0.8.0'
+$bridgeVersion = '0.8.1'
 $package = Join-Path $PSScriptRoot "StardewBridge\dist\StardewBridge-$bridgeVersion.zip"
 
 function Assert-StardewStopped {
@@ -36,8 +36,8 @@ foreach ($path in $mods, $target, $versions) {
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $stage = Join-Path $root ('.StardewBridge-' + [guid]::NewGuid().ToString('N'))
 $names = 'manifest.json','StardewBridge.dll','LICENSE'
-# 语音是本地可选素材。只延续固定目录中的清单、设置和声音，不带入旧程序集。
-function Copy-StardewVoiceFiles([string]$Source, [string]$Destination, [int]$Depth=0) {
+# 先保留本地设置和语音，再按语言补齐缺少的包，避免混入玩家自制的台词。
+function Copy-StardewVoiceFiles([string]$Source, [string]$Destination, [int]$Depth=0, [switch]$Bundled) {
     if (!(Test-Path -LiteralPath $Source -PathType Container)) { return }
     $dir = Get-Item -LiteralPath $Source -Force
     if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { return }
@@ -47,9 +47,10 @@ function Copy-StardewVoiceFiles([string]$Source, [string]$Destination, [int]$Dep
         if ($item.PSIsContainer) {
             if (($Depth -eq 0 -and $item.Name -in 'zh-CN','en-US','ja-JP') -or
                 ($Depth -eq 1 -and $item.Name -in 'wav','ogg')) {
-                Copy-StardewVoiceFiles $item.FullName $next ($Depth+1)
+                if ($Bundled -and $Depth -eq 0 -and (Test-Path -LiteralPath $next)) { continue }
+                Copy-StardewVoiceFiles $item.FullName $next ($Depth+1) -Bundled:$Bundled
             }
-        } elseif (($Depth -eq 0 -and $item.Name -eq 'settings.json') -or
+        } elseif (($Depth -eq 0 -and !$Bundled -and $item.Name -eq 'settings.json') -or
                   ($Depth -eq 1 -and $item.Name -eq 'voice_pack.json') -or
                   ($Depth -eq 2 -and $item.Extension -eq ('.'+$dir.Name))) {
             $null = [IO.Directory]::CreateDirectory($Destination)
@@ -96,6 +97,7 @@ try {
         Copy-Item -LiteralPath $config -Destination $stage
     }
     Copy-StardewVoiceFiles (Join-Path $target 'Host') (Join-Path $stage 'Host')
+    Copy-StardewVoiceFiles (Join-Path $PSScriptRoot 'Host') (Join-Path $stage 'Host') -Bundled
     Assert-StardewStopped
     $null = [IO.Directory]::CreateDirectory($mods)
     $backup = $null

@@ -1,8 +1,8 @@
 # 骷髅洞穴往返 · Skull Cavern trips
 
-**分屏停手后怪物仍会攻击。请保持矿工画面可见，受阻或生命骤降时立即接管。** 装有 Host View 时，可在出发前按 **Ctrl+F2** 切回分屏。本指南适用于 0.8.0，隔离副本已走通从小屋出发、乘车、首层迎战、撤离和返家。试验预设巴士、钥匙、余额与装备，深层采掘仍待实测。
+**分屏停手后怪物仍会攻击。请保持矿工画面可见，受阻或生命骤降时立即接管。** 装有 Host View 时，可在出发前按 **Ctrl+F2** 切回分屏。本指南适用于 0.8.x，隔离副本已走通从小屋出发、乘车、首层迎战、撤离和返家。试验预设巴士、钥匙、余额与装备，深层采掘仍待实测。
 
-**Monsters keep attacking in split-screen after assistance stops. Keep the miner visible and take over immediately if the route is blocked or health drops sharply.** With Host View installed, use **Ctrl+F2** before setting out. This guide covers 0.8.0. A complete cavern round trip still needs in-game verification.
+**Monsters keep attacking in split-screen after assistance stops. Keep the miner visible and take over immediately if the route is blocked or health drops sharply.** With Host View installed, use **Ctrl+F2** before setting out. This guide covers 0.8.x. A complete cavern round trip still needs in-game verification.
 
 ## 从农场出发 · Setting out
 

@@ -52,13 +52,30 @@ class Distribution(unittest.TestCase):
         host_view.mkdir()
         shutil.copyfile(release.ROOT / "HostView/manifest.json", host_view / "manifest.json")
         (host_view / "HostView.dll").write_bytes(b"MZ-test-host")
+        self.voices = tmp / "voices"
+        self.voice_files = set()
+        (self.source / "voices").mkdir()
+        for lang in ("zh-CN", "en-US", "ja-JP"):
+            index = Path("voices") / (lang + ".json")
+            pack = json.loads((release.ROOT / index).read_text(encoding="utf8"))
+            (self.voices / lang / "wav").mkdir(parents=True)
+            self.voice_files.add(f"Host/{lang}/voice_pack.json")
+            for clip in pack["clips"]:
+                name = clip["wav"]
+                data = f"{lang}/{name}".encode()
+                (self.voices / lang / name).write_bytes(data)
+                clip["sha256"] = sha256(data).hexdigest()
+                self.voice_files.add(f"Host/{lang}/{name}")
+            (self.source / index).write_text(json.dumps(pack), encoding="utf8")
+        (self.voices / "settings.json").write_bytes(b"DO_NOT_SHIP")
+        (self.voices / "zh-CN/wav/reference.wav").write_bytes(b"DO_NOT_SHIP")
         with (patch.multiple(release,ROOT=self.source,DIST=module.parent),
               patch.dict(os.environ,MY_KEY="DO_NOT_SHIP",STARDEW_TRIO_CONFIG=str(self.source/"farm_seats.json")),
               contextlib.redirect_stdout(io.StringIO())):
-            release.build(tmp / "out")
+            release.build(tmp / "out", self.voices)
         self.bundle = tmp / "out" / release.DOWNLOAD
-        self.assertEqual(self.bundle.name, "jizaihou-stardew-0.8.0-Windows.zip")
-        self.assertEqual(release.TITLE, "星露谷协作-0.8.0")
+        self.assertEqual(self.bundle.name, "jizaihou-stardew-0.8.1-Windows.zip")
+        self.assertEqual(release.TITLE, "星露谷协作-0.8.1")
         checksum = (self.bundle.parent / "SHA256.txt").read_text(encoding="utf8")
         self.assertEqual(checksum, sha256(self.bundle.read_bytes()).hexdigest() + "  " + self.bundle.name + "\n")
         self.install = tmp / release.TITLE
@@ -109,10 +126,11 @@ for name in sorted(root.glob('*.py')):
         with ZipFile(self.bundle) as package:
             names={k.removeprefix(release.TITLE+"/") for k in package.namelist()}
             self.assertEqual(names,{*release.CONTROLLERS,"farm_seats.example.json","星露谷求助.md",
-                                    "install.ps1","StardewBridge/dist/StardewBridge-0.8.0.zip",
+                                    "install.ps1","StardewBridge/dist/StardewBridge-0.8.1.zip",
+                                    *self.voice_files, "HOST_VOICE.md",
                                     "先看这里.md", "INSTALL.md", "PLAYER_GUIDE.md", "MINING.md",
                                     "可选/双Codex与Gemini.json", "LICENSE", "可选/HostView-1.2.0.zip"})
-            for guide in ("先看这里.md", "星露谷求助.md", "INSTALL.md", "PLAYER_GUIDE.md", "MINING.md"):
+            for guide in ("先看这里.md", "星露谷求助.md", "INSTALL.md", "PLAYER_GUIDE.md", "MINING.md", "HOST_VOICE.md"):
                 self.assertEqual((self.install/guide).read_bytes(), (self.source/guide).read_bytes())
             license_bytes = (self.source/"LICENSE").read_bytes()
             self.assertEqual(package.read(release.TITLE+"/LICENSE"), license_bytes)
@@ -130,6 +148,20 @@ for name in sorted(root.glob('*.py')):
         example=self.install/"farm_seats.example.json"
         shutil.copyfile(example,path)
         self.run_install(True)
+        self.assertEqual(len(self.voice_files), 39)
+        for name in self.voice_files:
+            self.assertEqual((self.config.parent / name).read_bytes(), (self.install / name).read_bytes())
+        self.assertFalse((self.config.parent / "Host/settings.json").exists())
+        for lang in ("zh-CN", "en-US", "ja-JP"):
+            folder = self.config.parent / "Host" / lang
+            pack = json.loads((folder / "voice_pack.json").read_text(encoding="utf8"))
+            self.assertEqual(pack["language"], lang)
+            self.assertEqual({c["scene"] for c in pack["clips"]}, {
+                "invite_follow", "end_follow", "accept_fishing", "call_helper", "delegate_crabpot",
+                "bait_chest", "cancel_task", "share_watering", "shop_wait", "path_cleared", "wrap_up", "good_night"})
+            for clip in pack["clips"]:
+                self.assertEqual((folder / clip["wav"]).read_text(), f'{lang}/{clip["wav"]}')
+                self.assertNotIn("sha256", clip)
         self.assertEqual(json.loads(self.config.read_text("utf8")),dict(P1=-1,P2=0,P3=0,P4=0,
                          Names={"p2":"Codex","p3":"Gemini","p4":"P4"},
                          Plots={"p2":[3,7,38,37],"p3":[3,43,38,74],"p4":[42,43,76,74]}))
@@ -174,6 +206,16 @@ for name in sorted(root.glob('*.py')):
         self.assertEqual(self.config.read_bytes(), b'{"P2":500}')
         self.assertFalse((self.game/"_versions").exists())
 
+    def test_release_rejects_replaced_or_missing_audio(self):
+        clip = self.voices / "zh-CN/wav/good_night_01.wav"
+        with patch.object(release, "ROOT", self.source):
+            clip.write_bytes(b"DO_NOT_SHIP")
+            with self.assertRaisesRegex(ValueError, "good_night_01"):
+                release.host_voices(self.voices)
+            clip.unlink()
+            with self.assertRaises(FileNotFoundError):
+                release.host_voices(self.voices)
+
     def test_upgrade_preserves_optional_local_voice_pack(self):
         host = self.config.parent / "Host"
         private = {"settings.json": b'{"Muted":true}', "zh-CN/voice_pack.json": b'{"language":"zh-CN"}',
@@ -187,6 +229,9 @@ for name in sorted(root.glob('*.py')):
             self.assertEqual((host / name).read_bytes(), content)
             self.assertEqual((self.game / "_versions" / "StardewBridge_v1" / "Host" / name).read_bytes(), content)
         self.assertFalse((host / "old.dll").exists())
+        self.assertEqual({p.name for p in (host / "zh-CN/wav").iterdir()}, {"a.wav"})
+        for lang in ("en-US", "ja-JP"):
+            self.assertEqual(len(list((host / lang / "wav").glob("*.wav"))), 12)
 
     def test_default_install_and_invalid_sync(self):
         malformed=self.source/"farm_seats.json"

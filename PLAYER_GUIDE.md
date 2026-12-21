@@ -1,8 +1,8 @@
-# Jizaihou for Stardew Valley · 0.8.0 player guide
+# Jizaihou for Stardew Valley · 0.8.1 player guide
 
 [简体中文](星露谷求助.md) · [Windows setup](INSTALL.md) · [First launch](#first-launch) · [Farmhands and models](#farmhands-and-models) · [Host shortcuts](#host-shortcuts) · [Task panel](#task-panel) · [Shared goals](#autonomous-schedules-and-shared-goals) · [Skull Cavern](MINING.md) · [PowerShell commands](#powershell-commands) · [Troubleshooting](#troubleshooting-and-shutdown)
 
-[Download 0.8.0 for Windows](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.0/jizaihou-stardew-0.8.0-Windows.zip). This release uses a different split-screen setup from the published 0.7.0 package. Keep the mods and scripts from the same build together. You are the host (**P1**). Choose one to three existing farmhands from **P2**, **P3** and **P4**. The defaults are Codex on P2 and Gemini on P3.
+[Download 0.8.1 for Windows](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.1/jizaihou-stardew-0.8.1-Windows.zip). This release uses a different split-screen setup from the published 0.7.0 package. Keep the mods and scripts from the same build together. You are the host (**P1**). Choose one to three existing farmhands from **P2**, **P3** and **P4**. The defaults are Codex on P2 and Gemini on P3.
 
 To try the mod without an AI account, start with a regular wooden or stone chest on a copy of your farm. Before assigning work, stand beside it and point at it. Press **F9** to designate it as the bait chest and **F9** again to clear it. Either action clears pot orders. Any F6 call stays active.
 
@@ -47,7 +47,7 @@ Each row shows a helper’s name and current activity or destination. Between ta
 
 ## First launch
 
-1. Back up your save. Stop old controllers, save and quit the game. Follow [Windows setup](INSTALL.md#download-and-verify) to download and verify the package. Extract it into a fresh folder and open PowerShell 7 inside `星露谷协作-0.8.0`. Check the [roster and plots](#farmhands-and-models). Run `pwsh -NoProfile -File .\install.ps1 -Game (Read-Host "Game directory") -SyncNames` when enabling helpers, upgrading older settings, changing players, renaming a character or adjusting plots.
+1. Back up your save. Stop old controllers, save and quit the game. Follow [Windows setup](INSTALL.md#download-and-verify) to download and verify the package. Extract it into a fresh folder and open PowerShell 7 inside `星露谷协作-0.8.1`. Check the [roster and plots](#farmhands-and-models). Run `pwsh -NoProfile -File .\install.ps1 -Game (Read-Host "Game directory") -SyncNames` when enabling helpers, upgrading older settings, changing players, renaming a character or adjusting plots.
 2. Each helper needs a cabin and a character already created in the game. Launch through SMAPI, load a copy of your farm as P1, close menus and unpause. For host-only play go to [Host shortcuts](#host-shortcuts).
 3. In the **SMAPI console**, enter `jz_join`. Check the seat, name, character ID and screen ID. Choose one command below. Replace the sample numbers with the actual IDs, **including any minus sign**. If the game was out of focus when you submitted the request, switch back within **15 seconds** and keep it in focus. Check `jz_join` again for **已确认** (confirmed) beside each helper.
 
@@ -143,7 +143,7 @@ Use these while P1 can move freely. For **F5** and **F6**, hold **Shift** for P2
 
 ### Optional host voice
 
-Place the voice pack's `Host` folder next to `Mods/StardewBridge/StardewBridge.dll` and reload the save. Hold **V** on the host screen to show the shortcuts. Release it to hide them. With no pack installed, the usual text prompts still work.
+The Windows installer places `Host` next to `Mods/StardewBridge/StardewBridge.dll` with 12 lines each in Chinese, English and Japanese. Load your farm. Hold **V** on the host screen to show the shortcuts. Release it to hide them. With no pack installed, the usual text prompts still work.
 
 | While holding V | Action |
 | --- | --- |
@@ -155,7 +155,7 @@ Place the voice pack's `Host` folder next to `Mods/StardewBridge/StardewBridge.d
 
 Manual lines never assign work. F4 voices requests and withdrawals separately. Within six seconds of a fishing invitation, F4 or the inviter's shortcut uses the fishing reply. Asking for help, delegating a crab pot, canceling all work and selecting a bait chest also have lines. A line already playing or started within 1.25 seconds prevents another from starting. Gameplay continues.
 
-Playback is local. Voice volume starts at 65% of the game's effects level. Preferences are stored in `Host/settings.json`. A language folder such as `Host/en-US` contains `voice_pack.json` with a matching `language` and a `clips` array. An entry like `{"scene":"good_night","wav":"wav/night.wav"}` plays a local WAV. Multiple entries for the same scene rotate. Use 16-bit mono PCM at 24 kHz, up to 512 KiB per clip and 64 clips per language. No synthesis service is needed.
+Playback is local. Voice volume starts at 65% of the game's effects level. Preferences are stored in `Host/settings.json`. A language folder such as `Host/en-US` contains `voice_pack.json` with a matching `language` and a `clips` array. An entry like `{"scene":"good_night","wav":"wav/night.wav"}` plays a local WAV. Multiple entries for the same scene rotate. Use 16-bit mono PCM at 24 kHz, up to 512 KiB per clip and 64 clips per language. No synthesis service is needed. To change “Good night, Nova!” see [voice credits, custom clips and TTS recommendations](HOST_VOICE.md#english).
 
 ## Task panel
 

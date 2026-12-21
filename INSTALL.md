@@ -2,9 +2,9 @@
 
 [简体中文](先看这里.md) · [Player guide](PLAYER_GUIDE.md) · [Host shortcuts](PLAYER_GUIDE.md#host-shortcuts)
 
-**[Download the Windows ZIP · 0.8.0](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.0/jizaihou-stardew-0.8.0-Windows.zip)** · [SHA256.txt](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.0/SHA256.txt) · [Install](#install-stardewbridge) · [Join](#join-and-recover) · [First day](#try-farm-work-or-a-trip)
+**[Download the Windows ZIP · 0.8.1](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.1/jizaihou-stardew-0.8.1-Windows.zip)** · [SHA256.txt](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.1/SHA256.txt) · [Install](#install-stardewbridge) · [Join](#join-and-recover) · [First day](#try-farm-work-or-a-trip)
 
-Start with a copy of your save, one helper, one day and a zero spending limit. The ZIP includes StardewBridge **0.8.0**, the controller and optional Host View **1.2.0**. Use PowerShell 7 (`pwsh`). If you’re upgrading, keep your old folder separate and update the mods and scripts together.
+Start with a copy of your save, one helper, one day and a zero spending limit. The ZIP includes StardewBridge **0.8.1**, [host voice lines in three languages](HOST_VOICE.md#english), the controller and optional Host View **1.2.0**. Use PowerShell 7 (`pwsh`). If you’re upgrading, keep your old folder separate and update the mods and scripts together.
 
 ## Choose what to install
 
@@ -19,16 +19,16 @@ The bridge uses the game's built-in local split-screen and exposes read-only JRP
 
 ## Download and verify
 
-Save [`jizaihou-stardew-0.8.0-Windows.zip`](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.0/jizaihou-stardew-0.8.0-Windows.zip) and [`SHA256.txt`](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.0/SHA256.txt) in the same folder. GitHub’s **Source code** archives lack the compiled mods. To compile them yourself, see [Build from source](#build-from-source).
+Save [`jizaihou-stardew-0.8.1-Windows.zip`](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.1/jizaihou-stardew-0.8.1-Windows.zip) and [`SHA256.txt`](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.1/SHA256.txt) in the same folder. GitHub’s **Source code** archives lack the compiled mods and finished WAVs. To compile them yourself, see [Build from source](#build-from-source).
 
 Open PowerShell in the download folder. Compare the hash with the entry for this ZIP. Stop on a mismatch.
 
 ```powershell
-(Get-FileHash -Algorithm SHA256 -LiteralPath .\jizaihou-stardew-0.8.0-Windows.zip).Hash
+(Get-FileHash -Algorithm SHA256 -LiteralPath .\jizaihou-stardew-0.8.1-Windows.zip).Hash
 Get-Content -LiteralPath .\SHA256.txt
 ```
 
-Extract the **whole ZIP** to a new folder. Open `星露谷协作-0.8.0` there. Check that `install.ps1`, `farm_gateway.py`, `farm_receipts.py`, `farm_panel.py` and `StardewBridge\dist\StardewBridge-0.8.0.zip` are present. If files are missing, check the archive name and extract the complete Windows bundle again. Keep each mod's `LICENSE` with its files.
+Extract the **whole ZIP** to a new folder. Open `星露谷协作-0.8.1` there. Check that `install.ps1`, `farm_gateway.py`, `farm_receipts.py`, `farm_panel.py`, `Host` and `StardewBridge\dist\StardewBridge-0.8.1.zip` are present. If files are missing, check the archive name and extract the complete Windows bundle again. Keep each mod's `LICENSE` with its files.
 
 ## Install StardewBridge
 
@@ -49,6 +49,8 @@ pwsh -NoProfile -File .\install.ps1 -Game (Read-Host "Game directory") -SyncName
 ```
 
 **Sync on first helper setup, on upgrade from a names-only configuration, and after changing seats, names or plots.** The installer copies `Names` and `Plots` together to `Mods\StardewBridge\config.json` and preserves other settings. Without sync it preserves the existing file. Missing or invalid plots disable field work. The installer backs up the previous bridge under `_versions\StardewBridge_vN` in the game directory. It installs only StardewBridge. To roll back, exit the game, keep the current mod outside `Mods`, restore the backup as `Mods\StardewBridge` and use the matching controller and display add-on.
+
+**Host voices install with the bridge.** The script copies `Host` to `Mods/StardewBridge/Host`, keeping your preferences and existing packs and adding only missing languages. For manual installs, copy the missing language folders too. Load your farm and press **V + 5** to try a line or **V + M** to mute. See [custom voices and TTS recommendations](HOST_VOICE.md#english).
 
 Model settings stay in the controller folder. Keep `backend` and `model` in the seat file even for local schedules. Sign in only for model-backed modes. For API access, use `api_key_env` for the name of an environment variable. Keep the key out of JSON.
 
@@ -136,10 +138,10 @@ pwsh -NoProfile -File .\StardewBridge\build.ps1 -Game $game
 if ($LASTEXITCODE -ne 0) { throw "StardewBridge build failed" }
 pwsh -NoProfile -File .\HostView\build.ps1 -Game $game
 if ($LASTEXITCODE -ne 0) { throw "Host View build failed" }
-python -B -X utf8 package_release.py
+python -B -X utf8 package_release.py --no-voices
 ```
 
-The output is in `dist\0.8.0`. [Verify and extract the ZIP](#download-and-verify) before installing.
+This local build omits the bundled voices. To include all 36 official lines, replace `--no-voices` with `--voices (Read-Host "Host directory from the extracted Windows ZIP")`. The packager checks each clip against the manifests in `voices/`. The output is in `dist\0.8.1`. [Verify and extract the ZIP](#download-and-verify) before installing.
 
 ## Tested setup and limits
 

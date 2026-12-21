@@ -1,5 +1,12 @@
 # 更新日志 · Changelog
 
+## 0.8.1 · 房主语音随包安装 / Host voices included
+
+**[Windows ZIP · 0.8.1](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.1/jizaihou-stardew-0.8.1-Windows.zip)** · [SHA-256](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.1/SHA256.txt) · [升级说明](docs/releases/0.8.1.md#升级) · [Upgrade notes](docs/releases/0.8.1.md#upgrading)
+
+- 中、英、日三语各 12 句，使用作者本人的声音和 MOSS-TTS v1.5（8B）预先合成。按 **V + 5** 道晚安，播放无需联网。升级保留本地设置和已有语言包。新增[自定义语音与 TTS 推荐](HOST_VOICE.md#简体中文)。
+- The Windows installer adds 36 local lines in Chinese, English and Japanese, synthesized ahead of time with the author’s voice and MOSS-TTS v1.5 (8B). Press **V + 5** to say good night. Upgrades keep existing packs and settings. See [custom voices and TTS recommendations](HOST_VOICE.md#english).
+
 ## 0.8.0 · 一起过农场生活 / A day on the farm
 
 **[Windows ZIP · 0.8.0](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.0/jizaihou-stardew-0.8.0-Windows.zip)** · [SHA-256](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.0/SHA256.txt) · [升级说明](docs/releases/0.8.0.md#简体中文) · [Upgrade notes](docs/releases/0.8.0.md#english)

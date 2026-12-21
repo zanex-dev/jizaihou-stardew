@@ -1,0 +1,79 @@
+{
+  "language": "ja-JP",
+  "engine": "OpenMOSS-Team/MOSS-TTS-v1.5 (8B)",
+  "voice": "zanex-dev",
+  "clips": [
+    {
+      "scene": "invite_follow",
+      "text": "ねえ、一緒に行こう。",
+      "wav": "wav/invite_follow_03.wav",
+      "sha256": "2a10b5908fdf139495bacfd3f32f56fa626e527b44d21cb235d1a630482fded9"
+    },
+    {
+      "scene": "end_follow",
+      "text": "ここまででいいよ。ありがとう。",
+      "wav": "wav/end_follow_03.wav",
+      "sha256": "c7c659c9e13cb42d943f5a9ebe7b792f0dfaed8ab41c567e322663d53404d5b1"
+    },
+    {
+      "scene": "accept_fishing",
+      "text": "いいね。いつもの場所でね。",
+      "wav": "wav/accept_fishing_01.wav",
+      "sha256": "1a30c1295b93df8e6f82b316762deeb86c95778e73ae1141be9a3570a28ce4a1"
+    },
+    {
+      "scene": "call_helper",
+      "text": "こっち、ちょっと手伝ってくれる？",
+      "wav": "wav/call_helper_03.wav",
+      "sha256": "a0cceb35c7e85594f0c21c4fddaa34cde760a44e331b810c0648d555e57a93ae"
+    },
+    {
+      "scene": "delegate_crabpot",
+      "text": "このカニかご、見てくれる？",
+      "wav": "wav/delegate_crabpot_03.wav",
+      "sha256": "eb6d1cfdb90f602382f574e4d833edfce3cde82f2ebe8bd227a8a93f891856c0"
+    },
+    {
+      "scene": "bait_chest",
+      "text": "釣り餌はこの箱に入れたよ。",
+      "wav": "wav/bait_chest_01.wav",
+      "sha256": "248bb414453e25d8a31b7f58d861eec10a30a0582dac1c2f9acff4b6964e9676"
+    },
+    {
+      "scene": "cancel_task",
+      "text": "ちょっと待って。あとは僕がやるよ。",
+      "wav": "wav/cancel_task_03.wav",
+      "sha256": "cb4d10ded0ecf2a8150f1859672f22a226af69e42bc7e694984bed531049108e"
+    },
+    {
+      "scene": "share_watering",
+      "text": "こっちは僕がやるよ。そっちはお願いね。",
+      "wav": "wav/share_watering_01.wav",
+      "sha256": "20f0109655521316ed4022e519fed0eceb03ae2cb2828e98bd89959646e9c9ac"
+    },
+    {
+      "scene": "shop_wait",
+      "text": "ちょっと買い物してくるね。すぐ戻るよ。",
+      "wav": "wav/shop_wait_01.wav",
+      "sha256": "11436a07ee126681b1f065c99f75a662db6520e8eb20822749be44235d8825d6"
+    },
+    {
+      "scene": "path_cleared",
+      "text": "よし、これで通れるよ。",
+      "wav": "wav/path_cleared_01.wav",
+      "sha256": "6fe14ba1d55d1a7f75d583e26f20ada5b37506c717edc1c64d948e1a12ccff6c"
+    },
+    {
+      "scene": "wrap_up",
+      "text": "お疲れさま。今日はここまでにしよう。",
+      "wav": "wav/wrap_up_03.wav",
+      "sha256": "f16fc5c93ce9f2f52bd6271137c9242c9a58c6f350b2297faa5193e4bfaca92c"
+    },
+    {
+      "scene": "good_night",
+      "text": "おやすみ、ノヴァ。また明日ね。",
+      "wav": "wav/good_night_01.wav",
+      "sha256": "307286e0ac257e8438c60beef79523752e5de4649a8408ac400041ad2005aac5"
+    }
+  ]
+}

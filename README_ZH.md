@@ -1,8 +1,8 @@
 # 星露谷协作
 
-**[English](README.md)** · [安装指南](先看这里.md) · [玩家手册](星露谷求助.md) · [0.8.0 说明](docs/releases/0.8.0.md#简体中文) · [更新日志](CHANGELOG.md)
+**[English](README.md)** · [安装指南](先看这里.md) · [玩家手册](星露谷求助.md) · [语音与 TTS](HOST_VOICE.md#简体中文) · [0.8.1 说明](docs/releases/0.8.1.md#简体中文) · [更新日志](CHANGELOG.md)
 
-**[下载 Windows 整包 · 0.8.0](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.0/jizaihou-stardew-0.8.0-Windows.zip)** · [SHA-256](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.0/SHA256.txt) · [第一次玩](#第一个早晨) · [从旧版升级](docs/releases/0.8.0.md#从-070-升级)
+**[下载 Windows 整包 · 0.8.1](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.1/jizaihou-stardew-0.8.1-Windows.zip)** · [SHA-256](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.1/SHA256.txt) · [第一次玩](#第一个早晨) · [从旧版升级](docs/releases/0.8.1.md#升级)
 
 **左上角钓鱼的那个是你。** 你还在等鱼咬钩，右上角的队友已经浇上了水，左下角在收菜，右下角在清树枝。
 
@@ -34,7 +34,7 @@
 
 准备好 Windows 版游戏、SMAPI、PowerShell 7 和带 tkinter 的 Python 3.15。按[安装指南](先看这里.md#安装)装好[自在法 0.10.0](https://github.com/zanex-dev/jizaihou/tree/v0.10.0)。备份存档，用副本试玩。每位助手都需要一间小屋和一个已建好的角色。
 
-1. **安装桥接。** 退出游戏，解压[整包](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.0/jizaihou-stardew-0.8.0-Windows.zip)。在 `星露谷协作-0.8.0` 里把[席位示例](farm_seats.example.json)另存为 `farm_seats.json`，第一天只保留 `p2`，填好角色名和责任田。在这个目录运行下面的命令，输入装有 SMAPI 的游戏目录。
+1. **安装桥接。** 退出游戏，解压[整包](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.1/jizaihou-stardew-0.8.1-Windows.zip)。在 `星露谷协作-0.8.1` 里把[席位示例](farm_seats.example.json)另存为 `farm_seats.json`，第一天只保留 `p2`，填好角色名和责任田。在这个目录运行下面的命令，输入装有 SMAPI 的游戏目录。
 
    ```powershell
    pwsh -NoProfile -File .\install.ps1 -Game (Read-Host "游戏目录") -SyncNames
@@ -50,10 +50,10 @@
 
 | 想怎么玩 | 需要什么 |
 | --- | --- |
-| 只用房主按键 | Windows 版《星露谷物语》、SMAPI 和 **StardewBridge 0.8.0**。无需 StardewMCP 或独立控制服务。 |
+| 只用房主按键 | Windows 版《星露谷物语》、SMAPI 和 **StardewBridge 0.8.1**。无需 StardewMCP 或独立控制服务。 |
 | 给队友安排农活 | 再装带 tkinter 的 Python 3.15 和[自在法](https://github.com/zanex-dev/jizaihou)，用中文派单台预览和确认。 |
 | 自己用整块屏幕 | 加装 **[Host View 1.2.0](先看这里.md#只看房主)**。**Ctrl+F2** 切换分屏，**Ctrl+F3** 看队友近况，**Ctrl+J** 翻日记。 |
-| [播放房主语音](星露谷求助.md#可选的房主语音) | 自备本地语音包，按住 **V** 调出选项。整包不含个人录音，播放无需语音合成服务。 |
+| [播放房主语音](星露谷求助.md#可选的房主语音) | 整包附中、英、日三语共 36 句。按 **V + 5** 道晚安，可以[换成自己的声音](HOST_VOICE.md#简体中文)。播放无需联网。 |
 | [让模型聊天或参与决策](星露谷求助.md#选助手和模型) | 按席位配置 CLI 或兼容 Chat Completions 的接口。游戏状态、聊天和任务可能发给所选服务，也可能产生费用。 |
 
 还可以一起[为社区中心备料](星露谷求助.md#自主生活与长期协作)、[去骷髅洞穴](星露谷求助.md#骷髅洞穴往返)或[参加节庆小游戏](星露谷求助.md#节庆和小游戏)。助手的消费额度默认是零，买东西前先看[金币上限](星露谷求助.md#金币单笔上限)。

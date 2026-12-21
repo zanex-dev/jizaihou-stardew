@@ -1,0 +1,79 @@
+{
+  "language": "zh-CN",
+  "engine": "OpenMOSS-Team/MOSS-TTS-v1.5 (8B)",
+  "voice": "zanex-dev",
+  "clips": [
+    {
+      "scene": "invite_follow",
+      "text": "走，跟我来。",
+      "wav": "wav/invite_follow_03.wav",
+      "sha256": "1c0a8d1455a5c3b1b8f8049c8cfc78c663a468e9aaba96bf6d3e43f81b3414bb"
+    },
+    {
+      "scene": "end_follow",
+      "text": "到这儿就行啦，你先去忙吧。",
+      "wav": "wav/end_follow_03.wav",
+      "sha256": "7a8a9061112708f66fb79b35ea495877c779a7bf403acc3187a958a7cbfc7f87"
+    },
+    {
+      "scene": "accept_fishing",
+      "text": "好啊，老地方见。",
+      "wav": "wav/accept_fishing_01.wav",
+      "sha256": "24f6a92d047634e65ebdfd8a41fd897f3218286a4472e05df4c99450e1be08d0"
+    },
+    {
+      "scene": "call_helper",
+      "text": "这边能搭把手吗？",
+      "wav": "wav/call_helper_03.wav",
+      "sha256": "e477d3b65e6ddc0f66ccd68ea33bb4898e4db559c716f729cec7e166d6e8264d"
+    },
+    {
+      "scene": "delegate_crabpot",
+      "text": "帮我看看这个蟹笼吧。",
+      "wav": "wav/delegate_crabpot_03.wav",
+      "sha256": "68c5278a23a745fe5919f4b0b7135650401bf6bfd350bf7357006f286411215f"
+    },
+    {
+      "scene": "bait_chest",
+      "text": "鱼饵在这个箱子里。",
+      "wav": "wav/bait_chest_01.wav",
+      "sha256": "8959685c59b6e670252863a2f9b2d559c3c18126d77b0b3481241cc25e52b9a3"
+    },
+    {
+      "scene": "cancel_task",
+      "text": "先停一下，接下来我来吧。",
+      "wav": "wav/cancel_task_03.wav",
+      "sha256": "728e6453c305291339961ac62993f0f5e0369775d48485bee2aec2b590109eb5"
+    },
+    {
+      "scene": "share_watering",
+      "text": "我浇这头，那头交给你啦。",
+      "wav": "wav/share_watering_01.wav",
+      "sha256": "1b91479a63d7d55475b499dad60910519c03549497052f7096656e4e576d63cb"
+    },
+    {
+      "scene": "shop_wait",
+      "text": "我去买点东西，马上回来。",
+      "wav": "wav/shop_wait_01.wav",
+      "sha256": "8da2f2813d2f099abb00a38d23968a71356ec3beb564252aa5220ce149997864"
+    },
+    {
+      "scene": "path_cleared",
+      "text": "路通啦，快过来吧。",
+      "wav": "wav/path_cleared_01.wav",
+      "sha256": "5c3d7bddc424bd72bb84d2334241a42c8eef783869cee3187288239dd8bdbe3c"
+    },
+    {
+      "scene": "wrap_up",
+      "text": "今天辛苦啦，收工吧。",
+      "wav": "wav/wrap_up_03.wav",
+      "sha256": "592ca8a57681d32a4e1d53b06b30b5c10185969c4197d734d82c16ecbb35a993"
+    },
+    {
+      "scene": "good_night",
+      "text": "诺瓦，晚安。明天见。",
+      "wav": "wav/good_night_01.wav",
+      "sha256": "ff7f490b605fff739a676088a8c3f2c06f0ff4a4944c43c58b8ddf38cd8f661c"
+    }
+  ]
+}

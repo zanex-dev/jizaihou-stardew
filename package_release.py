@@ -11,11 +11,11 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "StardewBridge" / "dist"
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 MOD = f"StardewBridge-{VERSION}.zip"
 HOST_VERSION = "1.2.0"
 HOST_ADDON = f"可选/HostView-{HOST_VERSION}.zip"
-EXTRAS = ("先看这里.md", "星露谷求助.md", "INSTALL.md", "PLAYER_GUIDE.md", "MINING.md",
+EXTRAS = ("先看这里.md", "星露谷求助.md", "INSTALL.md", "PLAYER_GUIDE.md", "MINING.md", "HOST_VOICE.md",
           "install.ps1", "farm_seats.example.json", "可选/双Codex与Gemini.json", "LICENSE")
 TITLE = f"星露谷协作-{VERSION}"
 # GitHub 会从附件文件名中去掉中文，校验清单需要使用实际下载名。包内目录保留中文。
@@ -70,9 +70,31 @@ def mod_archive(folder, name, unique_id, version, license_bytes):
     return archive(files)
 
 
-def build(output):
+def host_voices(source):
+    # 只取发行清单中逐条核过的成品。绝不遍历音频目录，也不读取本机的语音设置。
+    files = {}
+    for language in ("zh-CN", "en-US", "ja-JP"):
+        pack = json.loads((ROOT / "voices" / f"{language}.json").read_text(encoding="utf8"))
+        clips = pack["clips"]
+        if pack["language"] != language or len(clips) != 12 or len({c["scene"] for c in clips}) != 12:
+            raise ValueError(f"{language} 需要对应 12 个房主语音场景")
+        for clip in clips:
+            name = clip["wav"]
+            if not re.fullmatch(r"wav/[a-z0-9_]+\.wav", name):
+                raise ValueError(f"无效的语音文件名 {name}")
+            data = (source / language / name).read_bytes()
+            if not 0 < len(data) <= 524288 or sha256(data).hexdigest() != clip.pop("sha256"):
+                raise ValueError(f"{language}/{name} 与发行清单不符")
+            files[f"Host/{language}/{name}"] = data
+        files[f"Host/{language}/voice_pack.json"] = (json.dumps(pack, ensure_ascii=False, indent=2) + "\n").encode("utf8")
+    return files
+
+
+def build(output, voices):
     files = {name: controller(name) for name in CONTROLLERS}
     files.update({name: (ROOT / name).read_bytes() for name in EXTRAS})
+    if voices is not None:
+        files.update(host_voices(voices))
     files[f"StardewBridge/dist/{MOD}"] = mod_archive(
         DIST / "StardewBridge", "StardewBridge", "ZanexDev.StardewBridge", VERSION, files["LICENSE"])
     files[HOST_ADDON] = mod_archive(
@@ -91,4 +113,8 @@ def build(output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="打包并逐项校验星露谷协作日常版，输出 SHA-256")
     parser.add_argument("--output", type=Path, default=ROOT / "dist" / VERSION, help="默认输出到 dist 下的版本目录")
-    build(parser.parse_args().output)
+    audio = parser.add_mutually_exclusive_group(required=True)
+    audio.add_argument("--voices", type=Path, help="官方 Windows 整包解压后的 Host 目录，只收录清单匹配的成品")
+    audio.add_argument("--no-voices", action="store_true", help="本地从源码构建，不带预制房主语音")
+    args = parser.parse_args()
+    build(args.output, args.voices)

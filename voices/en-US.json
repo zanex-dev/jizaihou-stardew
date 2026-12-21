@@ -1,0 +1,79 @@
+{
+  "language": "en-US",
+  "engine": "OpenMOSS-Team/MOSS-TTS-v1.5 (8B)",
+  "voice": "zanex-dev",
+  "clips": [
+    {
+      "scene": "invite_follow",
+      "text": "Hey, come with me.",
+      "wav": "wav/invite_follow_03.wav",
+      "sha256": "f4187cc459a7b7558a4ec93e7a55c603ce72b141e2d42ae1dbc99f13a47ebbaf"
+    },
+    {
+      "scene": "end_follow",
+      "text": "Thanks. I can take it from here.",
+      "wav": "wav/end_follow_03.wav",
+      "sha256": "899089d76ba87a4f1bfa92d0a55a7fc83d0227cffc5f85ebcf4f03bc72009c9c"
+    },
+    {
+      "scene": "accept_fishing",
+      "text": "Sure. Same spot as last time?",
+      "wav": "wav/accept_fishing_01.wav",
+      "sha256": "d67a80c3da1731edcf1d65b8708db3215121448d85f8532b244e319a6951a7bd"
+    },
+    {
+      "scene": "call_helper",
+      "text": "Can you give me a hand over here?",
+      "wav": "wav/call_helper_03.wav",
+      "sha256": "5a8fe1293ad87faf51347c11eb71fd381f15f3d501b117cd42c2ab1edf9a9af2"
+    },
+    {
+      "scene": "delegate_crabpot",
+      "text": "Could you check this crab pot for me?",
+      "wav": "wav/delegate_crabpot_03.wav",
+      "sha256": "0eb68b7342b68eb562e68c498483e53bf7b33a84d777cfd5eb2fc460bb3ade4b"
+    },
+    {
+      "scene": "bait_chest",
+      "text": "The bait’s in this chest.",
+      "wav": "wav/bait_chest_01.wav",
+      "sha256": "f9802e7cd163ba2f0458b5ec6c249af1c1b579ad54d5a1dc05379ba624c9db9f"
+    },
+    {
+      "scene": "cancel_task",
+      "text": "Hold on. I’ll take over.",
+      "wav": "wav/cancel_task_03.wav",
+      "sha256": "cb5003e8971dbbd776e9e92a4a79a5f90dbfe07bc099fe4d8f70d97f48726f87"
+    },
+    {
+      "scene": "share_watering",
+      "text": "I’ll water this end. You take the other.",
+      "wav": "wav/share_watering_01.wav",
+      "sha256": "c1198c1456f892bacd65329dbf787b1ad9e1c5e2b442e1b3ec8c17684e3cfc7f"
+    },
+    {
+      "scene": "shop_wait",
+      "text": "I’ll be right back. Just grabbing a few things.",
+      "wav": "wav/shop_wait_01.wav",
+      "sha256": "9e38c478c225f0c5a37c05b96f9fcc2fa28999c93023ac067f9051399829a897"
+    },
+    {
+      "scene": "path_cleared",
+      "text": "All clear! You can get through now.",
+      "wav": "wav/path_cleared_01.wav",
+      "sha256": "b2cf5f610731d87d46881c1878d4f143d390b57cebf73d3e2a7f5a5d34de5300"
+    },
+    {
+      "scene": "wrap_up",
+      "text": "Thanks, everyone. Let's call it a day.",
+      "wav": "wav/wrap_up_03.wav",
+      "sha256": "f22cc343a89d83d658ec369a7380fd92443347efdd6ebb45e36420521be481ea"
+    },
+    {
+      "scene": "good_night",
+      "text": "Good night, Nova! See you tomorrow.",
+      "wav": "wav/good_night_01.wav",
+      "sha256": "8b23f5137c2cb96a161a1b423d0ddfdb34484fec3970ae3d706bc8883f7e3fa0"
+    }
+  ]
+}
