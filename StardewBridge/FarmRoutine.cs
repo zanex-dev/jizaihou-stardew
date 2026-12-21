@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
+using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.Xna.Framework;
 using StardewValley;
@@ -15,6 +17,43 @@ internal static class FarmRoutine
     private readonly record struct Cell(int x, int y, bool water, bool harvest,
         [property: JsonIgnore(Condition=JsonIgnoreCondition.WhenWritingNull)] string produce);
     private readonly record struct Soil(int x, int y, bool wet, int weeds);
+
+    // 弱键只认当前读档里的这一株。浇水、过夜不变，同格重种或重新读档不会沿用。
+    private sealed record PlantStamp(string Id,string Product);
+    private static readonly ConditionalWeakTable<Crop,PlantStamp> plantsByCrop = new();
+    internal static void ResetPlants() => plantsByCrop.Clear();
+    private static bool SinglePick(Crop crop) =>
+        !crop.dead.Value && !crop.forageCrop.Value && !crop.isWildSeedCrop() &&
+        crop.GetData() is {HarvestMethod:HarvestMethod.Grab,RegrowDays:<=0};
+
+    internal static string PlantId(Crop crop,string produce)
+    {
+        if (crop==null || produce==null || !SinglePick(crop)) return null;
+        var stamp=plantsByCrop.GetValue(crop,static c=>new(Guid.NewGuid().ToString("N"),Produce(c)));
+        return stamp.Product==produce ? stamp.Id : null;
+    }
+
+    // 副屏可能持有独立对象。回执只能查找房主见过的原株，不能为本屏副本生成令牌。
+    internal static string KnownPlant(Crop crop) =>
+        crop!=null && plantsByCrop.TryGetValue(crop,out var stamp) && SinglePick(crop) &&
+        stamp.Product==Produce(crop) ? stamp.Id : null;
+
+    // 与 settled 坐标一样按数组输出，避免为每株作物装箱或创建多个临时对象。
+    [JsonConverter(typeof(PlantWriter))]
+    private readonly record struct Plant(int X,int Y,string Id);
+    private sealed class PlantWriter : JsonConverter<Plant>
+    {
+        public override Plant Read(ref Utf8JsonReader reader,Type type,JsonSerializerOptions options) =>
+            throw new NotSupportedException();
+        public override void Write(Utf8JsonWriter writer,Plant value,JsonSerializerOptions options)
+        {
+            writer.WriteStartArray();
+            writer.WriteNumberValue(value.X);
+            writer.WriteNumberValue(value.Y);
+            writer.WriteStringValue(value.Id);
+            writer.WriteEndArray();
+        }
+    }
 
     // 只读周围八格。收集包种子优先落在杂草少的地方，助手不借此清障。
     private static int NearbyWeeds(Farm farm, int x, int y)
@@ -63,6 +102,16 @@ internal static class FarmRoutine
                                    crop.HarvestMinStack,produce.Price,expected!=null) : null;
     }
 
+    internal static bool Bare(Farm farm,int x,int y)
+    {
+        var pos = new Vector2(x,y);
+        // 锄头会先对物件和地形生效，所以连可走的草、地板和考古点也必须排除。
+        return !farm.terrainFeatures.ContainsKey(pos) && !farm.Objects.ContainsKey(pos) &&
+            !farm.IsTileBlockedBy(pos,CollisionMask.All,CollisionMask.None,false) && !farm.isWaterTile(x,y) &&
+            farm.doesTileHaveProperty(x,y,"TouchAction","Back") == null &&
+            farm.doesTileHaveProperty(x,y,"Diggable","Back") == "T";
+    }
+
     // plot 的上限为 300。按行压缩 [y,起点,终点]，每次重新检查人物、掉落物和地形变化。
     private static List<int[]> Tillable(Farm farm)
     {
@@ -70,24 +119,14 @@ internal static class FarmRoutine
         var back = farm.Map?.GetLayer("Back");
         if (back == null) return rows;
         int width = Math.Min(back.LayerWidth,301), height = Math.Min(back.LayerHeight,301);
-        bool Bare(int x, int y)
-        {
-            var tile = back.Tiles[x,y];
-            if (tile == null || (!tile.Properties.ContainsKey("Diggable") && !tile.TileIndexProperties.ContainsKey("Diggable")))
-                return false;
-            var pos = new Vector2(x,y);
-            // 锄头会先对物件和地形生效，所以连可走的草、地板和考古点也必须排除。
-            return !farm.terrainFeatures.ContainsKey(pos) && !farm.Objects.ContainsKey(pos) &&
-                !farm.IsTileBlockedBy(pos,CollisionMask.All,CollisionMask.None,false) && !farm.isWaterTile(x,y) &&
-                farm.doesTileHaveProperty(x,y,"TouchAction","Back") == null &&
-                farm.doesTileHaveProperty(x,y,"Diggable","Back") == "T";
-        }
         for (int y=0;y<height;y++)
         {
             int start = -1;
             for (int x=0;x<=width;x++)
             {
-                if (x < width && Bare(x,y))
+                if (x < width && back.Tiles[x,y] is {} tile &&
+                    (tile.Properties.ContainsKey("Diggable") || tile.TileIndexProperties.ContainsKey("Diggable")) &&
+                    Bare(farm,x,y))
                 {
                     if (start < 0) start = x;
                 }
@@ -101,7 +140,7 @@ internal static class FarmRoutine
         return rows;
     }
 
-    private static string Produce(Crop crop)
+    internal static string Produce(Crop crop)
     {
         // 与 Crop.harvest 读取同一份实时收成。只认能核对到普通物品表的 ID。
         string id = crop.indexOfHarvest.Value;
@@ -122,6 +161,8 @@ internal static class FarmRoutine
         var seed = preferred == null ? null : new { preferred.id, preferred.name, preferred.days, preferred.price };
         var empty = new List<Soil>();
         var crops = new List<Cell>();
+        var settled = new List<int[]>();
+        var plants = new List<Plant>();
         var planted = new Dictionary<string,int>();
         var giantRisk = new HashSet<string>();
         foreach (var pair in farm.terrainFeatures.Pairs)
@@ -139,11 +180,17 @@ internal static class FarmRoutine
             bool water = crop != null && !wet && dirt.needsWatering();
             bool harvest = crop != null && dirt.readyForHarvest() && !wild &&
                 crop.GetData()?.HarvestMethod == HarvestMethod.Grab;
-            if (crop != null && !water && !harvest) continue;
             var tile = pair.Key;
             int x = (int)tile.X, y = (int)tile.Y;
-            if (x != tile.X || y != tile.Y || !farm.isTileOnMap(x,y) ||
-                !farm.isTilePassable(tile) || farm.IsTileOccupiedBy(tile,Obstacles)) continue;
+            if (x != tile.X || y != tile.Y || !farm.isTileOnMap(x,y)) continue;
+            if (PlantId(crop,produce) is string token) plants.Add(new(x,y,token));
+            if (crop != null && !water && !harvest)
+            {
+                // 已核实无需再做的格仍给接力方看，不能从任务列表缺项推断已完成。
+                if (wet) settled.Add(new[] { x,y });
+                continue;
+            }
+            if (!farm.isTilePassable(tile) || farm.IsTileOccupiedBy(tile,Obstacles)) continue;
             if (crop != null) crops.Add(new(x,y,water,harvest,harvest ? produce : null));
             else if (farm.CanPlantSeedsHere(catalog[0].id,x,y,false,out _)) empty.Add(new(x,y,wet,NearbyWeeds(farm,x,y)));
         }
@@ -152,12 +199,32 @@ internal static class FarmRoutine
             catalog.RemoveAll(s=>s.giantSafe && giantRisk.Contains("(O)"+Products[s.id]));
             if (catalog.Count==0) empty.Clear();
         }
-        // StardewMCP 的抚摸任务只处理该地图上的动物，畜舍室内另算。
+        // 当前只统计农场室外的动物，畜舍内另算。
         int pets = 0;
         foreach (var animal in farm.animals.Values)
             if (!animal.wasPet.Value) pets++;
-        return new { crops, planted, pets, empty, seed, catalog, tillable=Tillable(farm), community=CommunityNeeds.Read(),
+        return new { crops, settled, plants, planted, pets, empty, seed, catalog, tillable=Tillable(farm), community=CommunityNeeds.Read(),
                      season=Game1.season.ToString().ToLowerInvariant(), day=Game1.dayOfMonth, year=Game1.year };
+    }
+
+    internal static bool SeedStack(StardewValley.Object item) =>
+        item.GetType()==typeof(StardewValley.Object) && item.Category==StardewValley.Object.SeedsCategory &&
+        item.ItemId!=null && Products.ContainsKey(item.ItemId) && item.QualifiedItemId=="(O)"+item.ItemId &&
+        Game1.objectData.ContainsKey(item.ItemId) && item.Stack>0 && item.Quality==0 &&
+        !item.IsRecipe && !item.specialItem && !item.questItem.Value && string.IsNullOrEmpty(item.questId.Value) &&
+        string.IsNullOrEmpty(item.orderData.Value) && item.heldObject.Value==null && item.preserve.Value==null &&
+        !item.modData.Any();
+
+    internal static bool CanSow(Farm farm,string id,int x,int y)
+    {
+        var tile=new Vector2(x,y);
+        if (!Products.TryGetValue(id,out var product) || Variety(id,product) is not Seed option ||
+            Game1.dayOfMonth+option.days>28 || !farm.isTilePassable(tile) || farm.IsTileOccupiedBy(tile,Obstacles) ||
+            farm.Objects.ContainsKey(tile) || !farm.CanPlantSeedsHere(id,x,y,false,out _)) return false;
+        if (option.giantSafe)
+            foreach (var pair in farm.terrainFeatures.Pairs)
+                if (pair.Value is HoeDirt {crop: Crop old} && Produce(old)=="(O)"+product) return false;
+        return true;
     }
 
     private static List<object> Seeds(Farmer me, out HashSet<string> blocked)
@@ -167,36 +234,26 @@ internal static class FarmRoutine
         for (int slot=0;slot<me.Items.Count;slot++)
         {
             if (me.Items[slot] is not StardewValley.Object item) continue;
-            // MCP 的 plant 按内部名或显示名取第一堆完全匹配的物品。防止别的物品同名被误用。
             string id = item.ItemId;
-            string name = item.Name, display = item.DisplayName;
-            foreach (string candidate in Products.Keys)
-                if (candidate != id && Game1.objectData.TryGetValue(candidate,out var data) &&
-                    (string.Equals(data.Name,name,StringComparison.OrdinalIgnoreCase) ||
-                     string.Equals(data.Name,display,StringComparison.OrdinalIgnoreCase))) blocked.Add(candidate);
-            if (!Products.ContainsKey(id)) continue;
-            // 与物资箱一样排除带特殊用途或附加数据的物品。品质留给控制器按原版取物顺序核对。
-            if (item.GetType() != typeof(StardewValley.Object) || item.QualifiedItemId != "(O)"+id ||
-                !Game1.objectData.TryGetValue(id,out var prototype) || name != prototype.Name ||
-                item.IsRecipe || item.specialItem || item.questItem.Value || item.Stack < 1 ||
-                !string.IsNullOrEmpty(item.questId.Value) || !string.IsNullOrEmpty(item.orderData.Value) ||
-                item.heldObject.Value != null || item.preserve.Value != null || item.modData.Any())
-            {
-                blocked.Add(id);
-                continue;
-            }
-            if (!blocked.Contains(id))
-                seeds.Add(new { id, name=item.Name, slot, stack=item.Stack, quality=item.Quality });
+            if (id==null || !Products.ContainsKey(id)) continue;
+            // 购种仍需防止并入受保护堆。播种可单独指定另一堆普通种子。
+            if (!SeedStack(item)) blocked.Add(id);
+            else seeds.Add(new { id, name=item.Name, slot, stamp=Depot.Stamp(item), stack=item.Stack, quality=item.Quality });
         }
         return seeds;
     }
 
-    // 按到岸边的步数搜索。use_tool 只对地图水格执行补水，原版还须允许在该格装水。
+    // 原版水井本身也是建筑，允许从可站立的相邻格补水。
+    internal static bool CanRefill(Farm farm,int x,int y) => farm.CanRefillWateringCanOnTile(x,y) &&
+        !farm.IsTileOccupiedBy(new Vector2(x,y),Obstacles & ~CollisionMask.Buildings);
+
     private static object Refill(Farm farm, Farmer me)
     {
         var start = me.TilePoint;
         if (farm == null || me.currentLocation != farm || !farm.isTileOnMap(start.X,start.Y)) return null;
         var seen = new HashSet<Point> { start };
+        var exits = new HashSet<Point>();
+        foreach (var warp in farm.warps) exits.Add(new Point(warp.X,warp.Y));
         var queue = new Queue<(Point tile,int distance)>();
         queue.Enqueue((start,0));
         var box = me.GetBoundingBox();
@@ -207,13 +264,10 @@ internal static class FarmRoutine
                 var next = here.tile + step;
                 int x = next.X, y = next.Y;
                 if (!seen.Add(next) || !farm.isTileOnMap(x,y)) continue;
-                if (farm.isWaterTile(x,y) || farm.doesTileHaveProperty(x,y,"Water","Back") != null)
-                {
-                    if (farm.CanRefillWateringCanOnTile(x,y) && !farm.IsTileOccupiedBy(next.ToVector2(),Obstacles))
-                        return new { x, y, standX=here.tile.X, standY=here.tile.Y, here.distance };
-                    continue;
-                }
-                if (farm.doesTileHaveProperty(x,y,"TouchAction","Back") != null) continue;
+                if (CanRefill(farm,x,y)) return new { x, y, standX=here.tile.X, standY=here.tile.Y, here.distance };
+                if (farm.isWaterTile(x,y) || exits.Contains(next) ||
+                    farm.doesTileHaveProperty(x,y,"TouchAction","Back")!=null ||
+                    farm.doesTileHaveProperty(x,y,"TemporaryBarrier","Back")!=null) continue;
                 box.X = x*64 + 32 - box.Width/2;
                 box.Y = y*64 + 32 - box.Height/2;
                 if (!farm.isCollidingPosition(box,Game1.viewport,true,0,false,me,false,false,false,true))
@@ -223,35 +277,23 @@ internal static class FarmRoutine
         return null;
     }
 
-    private static Tool FindTool(Farmer me, string name)
+    internal static int ToolSlot<T>(Farmer me) where T:Tool
     {
-        // 与 StardewMCP 的 use_tool 一致。全背包中先查完全匹配，找不到才用第一把部分匹配的工具。
-        const StringComparison match = StringComparison.OrdinalIgnoreCase;
-        Tool selected = null;
-        foreach (var item in me.Items)
-        {
-            if (item is not Tool tool) continue;
-            string id = tool.Name, display = tool.DisplayName;
-            if (string.Equals(id,name,match) || string.Equals(display,name,match))
-            {
-                selected = tool;
-                break;
-            }
-            if (selected == null && (id?.Contains(name,match) == true || display?.Contains(name,match) == true))
-                selected = tool;
-        }
-        return selected;
+        for (int slot=0;slot<me.Items.Count;slot++)
+            if (me.Items[slot]?.GetType()==typeof(T)) return slot;
+        return -1;
     }
 
     public static object Worker(Farmer me)
     {
-        var can = FindTool(me,"Watering Can") as WateringCan;
-        bool hoe = FindTool(me,"Hoe")?.GetType() == typeof(Hoe);
+        int canSlot=ToolSlot<WateringCan>(me), hoeSlot=ToolSlot<Hoe>(me);
+        var can = canSlot<0 ? null : (WateringCan)me.Items[canSlot];
+        bool hoe = hoeSlot>=0;
         int water = can?.IsBottomless == true ? 999 : Math.Max(0,can?.WaterLeft ?? 0);
         int capacity = can?.IsBottomless == true ? 999 : Math.Max(0,can?.waterCanMax ?? 0);
         var farm = Game1.getFarm();
         var refill = water == 0 && capacity > 0 ? Refill(farm,me) : null;
-        // StardewMCP 的 animals pet 只会选本席或无主的动物，房主名下的不能分给助手。
+        // 助手只能照料本席或无主的动物。
         bool canPet = false;
         if (farm != null)
             foreach (var animal in farm.animals.Values)
@@ -265,6 +307,7 @@ internal static class FarmRoutine
             }
         var p = me.TilePoint;
         return new { water, capacity, refill, hoe, space=me.freeSpotsInInventory(), x=p.X, y=p.Y, canPet,
+            canSlot, canStamp=can==null ? null : Depot.Stamp(can), hoeSlot, hoeStamp=hoe ? Depot.Stamp(me.Items[hoeSlot]) : null,
             seeds=Seeds(me, out var blockedSeeds), blockedSeeds, gold=me.Money, limit=Budget.GoldLimit() };
     }
 }

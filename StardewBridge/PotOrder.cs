@@ -22,11 +22,13 @@ internal sealed class PotOrder
     public object Target { get; }
     public object Receipt { get; private set; }
     public bool At(string location, int tileX, int tileY) => map == location && x == tileX && y == tileY;
-    public object Snapshot() => new { ticket = Ticket, receipt = Receipt, daily = Daily, pending };
+    public object Snapshot() => new { ticket = Ticket, receipt = Receipt, daily = Daily, pending,
+        owner = owner.ToString(System.Globalization.CultureInfo.InvariantCulture) };
 
-    public void Assign(object at)
+    public void Assign((int x,int y) tile)
     {
-        Shore = at;
+        Shore = tile;
+        var at = new { map, tile.x, tile.y };
         Ticket = new { id, at, to, pot = Target };
     }
 
@@ -41,7 +43,12 @@ internal sealed class PotOrder
         return next;
     }
 
-    private object Shore { get; set; }
+    private (int x,int y) Shore { get; set; }
+    private bool AtShore()
+    {
+        var p = Game1.player.TilePoint;
+        return Game1.currentLocation.NameOrUniqueName == map && p.X == Shore.x && p.Y == Shore.y;
+    }
 
     private PotOrder(string id, string to, int x, int y, CrabPot pot, GameLocation location)
     {
@@ -69,7 +76,9 @@ internal sealed class PotOrder
             !Game1.currentLocation.Objects.TryGetValue(new Vector2(x, y), out var obj) ||
             obj is not CrabPot pot || (pot.owner.Value != 0 && pot.owner.Value == Game1.player.UniqueMultiplayerID))
             return null;
-        return new PotOrder(id, to, x, y, pot, Game1.currentLocation);
+        var order = new PotOrder(id, to, x, y, pot, Game1.currentLocation);
+        order.Assign((p.X, p.Y));
+        return order;
     }
 
     // 各分屏在同一游戏主线程依次执行。按名字认席位，重连后 ScreenId 可能变化。
@@ -91,6 +100,7 @@ internal sealed class PotOrder
             var here = Game1.currentLocation;
             if (Game1.timeOfDay >= 2200) text = "已到晚上十点，未操作蟹笼";
             else if (here.NameOrUniqueName != map) text = "不在指定地图，未操作蟹笼";
+            else if (!AtShore()) text = "已离开委托岸格，未操作蟹笼";
             else if (!Original() || !here.Objects.TryGetValue(new Vector2(x, y), out var obj) ||
                      obj is not CrabPot pot || pot.owner.Value != owner)
                 text = "蟹笼已移走或归属变化，未操作";
@@ -102,7 +112,7 @@ internal sealed class PotOrder
                     pending = true;
                     var prefix = text;
                     chest.Supply(x, y,
-                        () => !Cancelled && !Paused && Original() && Seats.Current() == seat && File.Exists(flag.FullName)
+                        () => !Cancelled && !Paused && AtShore() && Original() && Seats.Current() == seat && File.Exists(flag.FullName)
                               && Game1.timeOfDay < 2200,
                         message =>
                         {

@@ -2,6 +2,7 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
+from copy import deepcopy
 import json
 from threading import Event, Lock
 import time
@@ -10,7 +11,9 @@ from jizaihou.core.kernel import JizaiKernel
 
 import farm_crew as crew
 from farm_models import ask
-from farm_night import Night, due
+from farm_night import Night
+from farm_gateway import Gateway
+from farm_arrival import HelpOrder, available, late
 from farm_pot_order import tickets
 from stardew_plugin import Stardew
 
@@ -37,98 +40,114 @@ def decide(seat, message, *, move=False, forward=None):
     return answer["choice"], answer["text"].strip()
 
 
-def current(dispatch, seat, ticket, *, move=False):
-    if crew.STOP.exists():
-        return False
-    try:
-        state, player, _ = crew.check(seat, wait=False)
-    except RuntimeError as exc:
-        print(seat, "中止当前工单", exc, flush=True)
-        return False
-    if due(state, player):
-        print("已到收工时间，停止求助", ticket["id"][:8], flush=True)
-        return False
-    host = dispatch("stardew.host")
-    if (host and host["save"] == crew.SAVE and not host.get("paused") and host.get("time", 0) < 2200
-            and not crew.STOP.exists()
-            and any(other == ticket for other, _ in tickets(host))):
-        return True
-    print("求助已失效或暂停，停止后续动作", ticket["id"][:8], flush=True)
-    return False
+def _online(frame):
+    if not frame or frame.get("paused") is not False or late(frame):
+        return []
+    client = Gateway(read=lambda:frame)
+    online = []
+    for seat in crew.SEATS:
+        try:
+            if available(client.view(seat)):
+                online.append(seat)
+        except RuntimeError:
+            continue
+    return online
 
 
-def say(seat, text):
-    _, ok = crew.call(seat, "say", text=text[:112])
-    if not ok:
-        raise RuntimeError(f"{seat} 发言失败")
-    print(crew.SEATS[seat], text, flush=True)
+def say(order, text):
+    # 游戏输入框按 UTF-16 长度限制。控制字符和命令不进聊天框。
+    text = text.strip()
+    if not text or text.startswith("/") or not text.isprintable():
+        raise ValueError("求助发言须为一行普通文字")
+    text = text.encode("utf-16-le")[:224].decode("utf-16-le",errors="ignore")
+    row = order.ready()
+    if not row or order.perform(row,"say",text=text) != "completed":
+        raise RuntimeError("未核实本席发言，停止后续操作。")
+    print(crew.SEATS[order.seat], text, flush=True)
 
 
 def relay(dispatch, ticket, *, move=False, progress=None, abort=None):
-    print("房主求助", ticket["id"][:8], ticket["at"], flush=True)
+    ticket = deepcopy(ticket)
     target = ticket.get("to", "auto")
-    if target == "auto":
-        team = crew.online(crew.check(wait=False)[0])
-    else:
-        team = [target] if target in crew.SEATS else []
-    if not team:
-        return
+
+    def read():
+        return dispatch("stardew.host")
 
     def active():
-        if abort and abort.is_set():
-            return False
-        return current(dispatch, seat, ticket, move=move) and not (abort and abort.is_set())
+        return not crew.STOP.exists() and not (abort and abort.is_set())
+
+    frame = read()
+    team = [s for s in _online(frame) if target in ("auto",s)]
+    if not team or not active():
+        return
+    print("房主求助", ticket["id"][:8], ticket["at"], flush=True)
+    orders = {s:HelpOrder(s,ticket,active,read) for s in team}
+    for order in orders.values():
+        if not order.view(frame):
+            return
+
+    def send(sender, recipient, text):
+        dispatch("stardew.send",sender,ticket,text,recipient)
+        answer = dispatch("stardew.receive",recipient)
+        expected = {k:ticket[k] for k in ("id","at","pot") if k in ticket}
+        expected.update({"from":sender, "text":text})
+        return answer if answer == expected else None
 
     message = ticket
     for i, seat in enumerate(team):
-        if not active():
+        order = orders[seat]
+        before = order.ready()
+        if not before:
             return
         forward = team[i+1] if i+1 < len(team) else None
-        choice, text = decide(seat, message, move=move, forward=forward)
-        if not active():
+        choice, text = decide(seat,message,move=move,forward=forward)
+        after = order.view()
+        if not after or not available(after) or any(before[k] != after[k] for k in ("map","tile","nextSeq")):
             return
+        response = choice + " · " + text
         if choice != "转交":
-            response = choice + " · " + text
-            if i:
-                previous = team[i-1]
-                dispatch("stardew.send", seat, message, response, previous)
-                receipt = dispatch("stardew.receive", previous)
-                if not receipt or receipt["id"] != ticket["id"]:
-                    return seat, "failed", "求助回话未送达。"
-                response = receipt["text"]
-            say(seat, response)
+            if i and not send(seat,team[i-1],response):
+                return seat,"failed","求助回话未送达。"
+            say(order,response)
             break
-        if not forward:
-            return seat, "failed", "没有其他在线队友可接手。"
-        dispatch("stardew.send", seat, ticket, text, forward)
-        message = dispatch("stardew.receive", forward)
-        if not message or message["id"] != ticket["id"]:
-            return seat, "failed", "自在法未送达，队友没有收到求助。"
-        print("自在法", message["id"][:8], crew.SEATS[seat], "→", crew.SEATS[forward], flush=True)
-        say(seat, "转交 · " + text)
+        if not forward or not orders[forward].current():
+            return seat,"failed","没有其他在线队友可接手。"
+        message = send(seat,forward,text)
+        if not message:
+            return seat,"failed","自在法未送达，队友没有收到求助。"
+        say(order,response)
         if progress:
-            progress(seat, "forwarded", text)
-            progress(forward, "thinking")
+            progress(seat,"forwarded",text)
+            progress(forward,"thinking")
 
     if not move or choice != "接手":
-        return seat, "accepted" if choice == "接手" else "declined", text
-
+        return seat,"accepted" if choice == "接手" else "declined",text
     if progress:
-        progress(seat, "moving", text)
-    result = dispatch("stardew.arrive", seat, ticket, active)
-    print(ticket["id"][:8], seat, result["status"], flush=True)
-    if result["status"] == "arrived" and "pot" in ticket:
-        if not active():
+        progress(seat,"moving",text)
+    if not order.ready():
+        return
+    result = dispatch("stardew.arrive",seat,ticket,active,order)
+    if result["status"] == "unknown":
+        return seat,result["status"],result["text"]
+    if result["status"] == "arrived":
+        at = ticket["at"]
+        point = [at["x"],at["y"]]
+        row = order.ready()
+        if not row or row["map"] != at["map"] or max(abs(a-b) for a,b in zip(row["tile"],point)) > 1:
             return
-        if progress:
-            progress(seat, "tending")
-        result = dispatch("stardew.tend", seat, ticket, active, lambda: dispatch("stardew.host"))
-        print(ticket["id"][:8], seat, "蟹笼", result["status"], flush=True)
+        if "pot" in ticket:
+            if row["tile"] != point:
+                return
+            order.place = at["map"],point
+            order.reporting = True
+            if progress:
+                progress(seat,"tending")
+            result = dispatch("stardew.tend",seat,ticket,order.current,read)
     if result["status"] != "cancelled":
-        if not active():
+        if not order.current():
             return
-        say(seat, result["text"])
-    return seat, result["status"], result["text"]
+        say(order,result["text"])
+    return seat,result["status"],result["text"]
 
 
 def _slots(ticket):
@@ -154,7 +173,12 @@ class Dispatcher:
         tmp = path.with_suffix(".json.tmp")
         try:
             tmp.write_text(json.dumps(self.status, ensure_ascii=False, indent=2), encoding="utf8")
-            tmp.replace(path)
+            try:
+                tmp.replace(path)
+            except PermissionError:
+                # Windows 上面板可能仍持有前一版。只重试替换状态文件，不重做游戏操作。
+                time.sleep(.03)
+                tmp.replace(path)
         except OSError as exc:
             print("无法更新队友进度", exc, flush=True)
 
@@ -169,10 +193,7 @@ class Dispatcher:
 
         progress(seat, "thinking")
         try:
-            if self.move:
-                reply = relay(self.dispatch, ticket, move=True, progress=progress, abort=abort)
-            else:
-                reply = relay(self.dispatch, ticket)
+            reply = relay(self.dispatch, ticket, move=self.move, progress=progress, abort=abort)
             if isinstance(reply, tuple):
                 if reply[0] != seat:
                     progress(seat, "forwarded", "已转交 " + crew.SEATS[reply[0]])
@@ -189,27 +210,27 @@ class Dispatcher:
             return
         progress(seat, "cancelled", "求助已失效或暂停。")
 
-    def poll(self, pool, state, game, player, night):
+    def poll(self, pool, state, night):
         rows = list(tickets(state))
-        paused = not state or state.get("paused")
-        late = due(game, player) or (state or {}).get("time", 0) >= 2200
+        paused = not state or state.get("paused") is not False
+        closing = late(state or {})
         busy = set()
         for future, (ticket, abort) in list(self.running.items()):
             if future.done():
                 future.result()
                 del self.running[future]
                 continue
-            if paused or late or not any(other == ticket for other, _ in rows):
+            if paused or closing or not any(other == ticket for other, _ in rows):
                 abort.set()
             busy.update(_slots(ticket))
 
-        # 等最后一个在途动作返回后再送在线助手回家。
-        if night and not busy and not paused:
-            late = night.handle(game, player) or late
-        online = crew.online(game)
+        # 收工时按席观察，仍在移动的等释放，其他席不等模型回话。
+        if night and not paused:
+            closing = night.handle(state) or closing
+        online = _online(state)
         for ticket, receipt in rows:
             key = ticket["id"]
-            if late or receipt is not None:
+            if closing or receipt is not None:
                 self.seen.add(key)
             if key in self.seen or paused:
                 continue
@@ -222,12 +243,13 @@ class Dispatcher:
             if not busy.intersection(slots):
                 self.seen.add(key)
                 abort = Event()
+                ticket = deepcopy(ticket)
                 self.running[pool.submit(self.run, ticket, abort, seat)] = ticket, abort
             busy.update(slots)
 
 
 def listen(dispatch, *, move=False):
-    with (crew.control_lock(), closing(Night()) if move else nullcontext() as night,
+    with (crew.control_lock(), closing(Night(read=lambda:dispatch("stardew.host"))) if move else nullcontext() as night,
           ThreadPoolExecutor(max_workers=len(crew.SEATS)) as pool):
         # 只响应本次监听开始之后的按键。
         jobs = Dispatcher(dispatch, move, dispatch("stardew.host"))
@@ -239,11 +261,14 @@ def listen(dispatch, *, move=False):
               "进入农场后按 F6 求助、F5 选笼，Ctrl+C 停止。", flush=True)
         try:
             while not crew.STOP.exists():
-                game, host, _ = crew.check()
                 state = dispatch("stardew.host")
-                if state and state["save"] != crew.SAVE:
+                if state and state.get("save") != crew.SAVE:
                     raise SystemExit("桥接存档与当前农场不符，请检查 host 和 farm。")
-                jobs.poll(pool, state, game, host, night)
+                control = (state or {}).get("control") or {}
+                host = (control.get("players") or {}).get("p1")
+                if host and host.get("name") != crew.HOST:
+                    raise SystemExit("房主已变化，请重新核对当前农场。")
+                jobs.poll(pool,state,night)
                 time.sleep(0.5)
         finally:
             for _, abort in jobs.running.values():

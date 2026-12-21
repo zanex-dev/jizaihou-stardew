@@ -1,4 +1,4 @@
-"""在一次性目录中模拟 0.7.0 打包和升级。测试程序集不含游戏代码。"""
+"""在一次性目录中模拟打包和升级。测试程序集不含游戏代码。"""
 import contextlib
 import io
 from hashlib import sha256
@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -36,8 +37,7 @@ class Distribution(unittest.TestCase):
         (self.source / "farm_seats.json").write_text("DO_NOT_SHIP", encoding="utf8")
         module = tmp / "fixture" / "StardewBridge"
         module.mkdir(parents=True)
-        manifest = dict(UniqueID="ZanexDev.StardewBridge", Version="0.7.0", EntryDll="StardewBridge.dll")
-        (module / "manifest.json").write_text(json.dumps(manifest), encoding="utf8")
+        shutil.copyfile(release.ROOT / "StardewBridge/manifest.json", module / "manifest.json")
         compiled = powershell("""
             $opts = [Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new(
                 [Microsoft.CodeAnalysis.OutputKind]::DynamicallyLinkedLibrary)
@@ -57,7 +57,8 @@ class Distribution(unittest.TestCase):
               contextlib.redirect_stdout(io.StringIO())):
             release.build(tmp / "out")
         self.bundle = tmp / "out" / release.DOWNLOAD
-        self.assertEqual(self.bundle.name, "jizaihou-stardew-0.7.0-Windows.zip")
+        self.assertEqual(self.bundle.name, "jizaihou-stardew-0.8.0-Windows.zip")
+        self.assertEqual(release.TITLE, "星露谷协作-0.8.0")
         checksum = (self.bundle.parent / "SHA256.txt").read_text(encoding="utf8")
         self.assertEqual(checksum, sha256(self.bundle.read_bytes()).hexdigest() + "  " + self.bundle.name + "\n")
         self.install = tmp / release.TITLE
@@ -83,13 +84,34 @@ class Distribution(unittest.TestCase):
         if expect_success:
             self.assertEqual((self.config.parent/"LICENSE").read_bytes(), (self.source/"LICENSE").read_bytes())
 
+    def test_unpacked_controllers_load_without_the_source_checkout(self):
+        # 对照源目录独立核对，不能用打包白名单验证它本身。
+        names = {p.name for p in release.ROOT.glob("farm_*.py")} | {"stardew_plugin.py"}
+        self.assertSetEqual({p.name for p in self.install.glob("*.py")}, names)
+        import jizaihou.protocol.jrp as jrp
+        dependency = Path(jrp.__file__).resolve().parents[2]
+        probe = """
+import importlib, pathlib, sys
+root = pathlib.Path.cwd().resolve()
+sys.path[:0] = [str(root), sys.argv[1]]
+for name in sorted(root.glob('*.py')):
+    module = importlib.import_module(name.stem)
+    if pathlib.Path(module.__file__).resolve() != name:
+        raise RuntimeError(module.__file__)
+"""
+        env = {k:v for k, v in os.environ.items() if not k.startswith("STARDEW_TRIO_")}
+        check = subprocess.run([sys.executable, "-I", "-B", "-X", "utf8", "-c", probe, str(dependency)],
+                               cwd=self.install, capture_output=True, encoding="utf8", env=env,
+                               creationflags=subprocess.CREATE_NO_WINDOW, timeout=30)
+        self.assertEqual(check.returncode, 0, check.stderr)
+
     def test_bundle_and_sync_names(self):
         with ZipFile(self.bundle) as package:
             names={k.removeprefix(release.TITLE+"/") for k in package.namelist()}
             self.assertEqual(names,{*release.CONTROLLERS,"farm_seats.example.json","星露谷求助.md",
-                                    "install.ps1","StardewBridge/dist/StardewBridge-0.7.0.zip",
+                                    "install.ps1","StardewBridge/dist/StardewBridge-0.8.0.zip",
                                     "先看这里.md", "INSTALL.md", "PLAYER_GUIDE.md", "MINING.md",
-                                    "可选/双Codex与Gemini.json", "LICENSE", "可选/HostView-1.1.0.zip"})
+                                    "可选/双Codex与Gemini.json", "LICENSE", "可选/HostView-1.2.0.zip"})
             for guide in ("先看这里.md", "星露谷求助.md", "INSTALL.md", "PLAYER_GUIDE.md", "MINING.md"):
                 self.assertEqual((self.install/guide).read_bytes(), (self.source/guide).read_bytes())
             license_bytes = (self.source/"LICENSE").read_bytes()
@@ -109,16 +131,18 @@ class Distribution(unittest.TestCase):
         shutil.copyfile(example,path)
         self.run_install(True)
         self.assertEqual(json.loads(self.config.read_text("utf8")),dict(P1=-1,P2=0,P3=0,P4=0,
-                         Names={"p2":"Codex","p3":"Gemini","p4":"P4"}))
+                         Names={"p2":"Codex","p3":"Gemini","p4":"P4"},
+                         Plots={"p2":[3,7,38,37],"p3":[3,43,38,74],"p4":[42,43,76,74]}))
         custom = self.source/"seats.json"
-        seats = {"p4":dict(name="夏禾",backend="openai",model="offline",
+        seats = {"p4":dict(name="夏禾",backend="openai",model="offline",plot=[0,1,8,9],
                            base_url="http://127.0.0.1:11434/v1",api_key_env="MY_KEY")}
         custom.write_text(json.dumps(dict(seats=seats),ensure_ascii=False),encoding="utf8")
         old=dict(P1=1500,P2=20,P3=10,P4=500,Names={"p2":"old"},
                  ClubCoins={"p1":200,"p2":10}, StarTokens={"p4":5})
         self.config.write_text(json.dumps(old),encoding="utf8")
         self.run_install(True,STARDEW_TRIO_CONFIG=custom,MY_KEY="DO_NOT_SHIP")
-        self.assertEqual(json.loads(self.config.read_text("utf8")),dict(old,Names={"p4":"夏禾"}))
+        self.assertEqual(json.loads(self.config.read_text("utf8")),
+                         dict(old,Names={"p4":"夏禾"},Plots={"p4":[0,1,8,9]}))
         saved=self.game/"_versions"/"StardewBridge_v1"/"config.json"
         self.assertEqual(json.loads(saved.read_text("utf8")),old)
 
@@ -135,17 +159,51 @@ class Distribution(unittest.TestCase):
                 self.assertEqual(self.config.read_bytes(), b'{"P2":500}')
                 self.assertFalse((self.game/"_versions").exists())
 
+    def test_renamed_old_bridge_does_not_replace_the_installed_mod(self):
+        self.config.parent.mkdir(parents=True)
+        self.config.write_bytes(b'{"P2":500}')
+        bridge = self.install/"StardewBridge"/"dist"/release.MOD
+        with ZipFile(bridge) as package:
+            files = {k: package.read(k) for k in package.namelist()}
+        key = "StardewBridge/manifest.json"
+        manifest = json.loads(files[key])
+        manifest["Version"] = "0.7.0"
+        files[key] = json.dumps(manifest).encode("utf8")
+        bridge.write_bytes(release.archive(files))
+        self.run_install(False, expect_success=False)
+        self.assertEqual(self.config.read_bytes(), b'{"P2":500}')
+        self.assertFalse((self.game/"_versions").exists())
+
+    def test_upgrade_preserves_optional_local_voice_pack(self):
+        host = self.config.parent / "Host"
+        private = {"settings.json": b'{"Muted":true}', "zh-CN/voice_pack.json": b'{"language":"zh-CN"}',
+                   "zh-CN/wav/a.wav": b'voice-test', "zh-CN/ogg/a.ogg": b'voice-test-ogg'}
+        for name, content in private.items():
+            (host / name).parent.mkdir(parents=True, exist_ok=True)
+            (host / name).write_bytes(content)
+        (host / "old.dll").write_bytes(b"extra")
+        self.run_install(False)
+        for name, content in private.items():
+            self.assertEqual((host / name).read_bytes(), content)
+            self.assertEqual((self.game / "_versions" / "StardewBridge_v1" / "Host" / name).read_bytes(), content)
+        self.assertFalse((host / "old.dll").exists())
+
     def test_default_install_and_invalid_sync(self):
         malformed=self.source/"farm_seats.json"
         self.run_install(False,STARDEW_TRIO_CONFIG=malformed)
         self.assertFalse(self.config.exists())
         old=b'{"P1":-1, "P2":500, "P3":0, "ClubCoins":{"p2":30}, "StarTokens":{"p1":2}}'
         self.config.write_bytes(old)
+        neighbor = self.game / "Mods" / "Unrelated"
+        neighbor.mkdir()
+        untouched = neighbor / "config.json"
+        untouched.write_bytes(b'{"ID":"-9007199254740997"}')
         self.run_install(False,STARDEW_TRIO_CONFIG=malformed)
         self.assertEqual(self.config.read_bytes(),old)
         self.run_install(True,expect_success=False,STARDEW_TRIO_CONFIG=malformed)
         self.assertEqual(self.config.read_bytes(),old)
         self.assertFalse((self.game/"_versions"/"StardewBridge_v2").exists())
+        self.assertEqual(untouched.read_bytes(), b'{"ID":"-9007199254740997"}')
 
 
 if __name__=="__main__":

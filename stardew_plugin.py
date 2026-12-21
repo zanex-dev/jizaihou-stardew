@@ -52,11 +52,21 @@ class Stardew:
         return state["preview"]
 
     def farm(self):
-        # 只有查看社区分屏状态时才需要 StardewMCP。
-        from farm_crew import request
-        state = request("/api/state")
-        return {key: state.get(key) for key in
-                ("ready", "saveFolder", "season", "dayOfMonth", "time", "weather", "players")}
+        from farm_goals import snapshot
+        frame = self.host() or {}
+        seats = snapshot(frame)
+        host = seats.get("p1", {}).get("world", {})
+        players = []
+        for seat, row in seats.items():
+            state = dict(name=row["name"], location=row.get("map"), tile=row.get("tile"),
+                         menu=row.get("menu"), inBed=row["world"].get("inBed"))
+            players.append(dict(id=seat, active=True, state=state))
+        clock = frame.get("time")
+        stamp = (f"{clock//100:02d}:{clock%100:02d}" if seats and type(clock) is int
+                 and 0 <= clock <= 2600 and clock%100 < 60 else None)
+        return dict(ready=bool(seats), saveFolder=frame.get("save") if seats else None,
+                    season=host.get("season"), dayOfMonth=host.get("dayOfMonth"),
+                    time=stamp, weather=host.get("weather"), players=players)
 
     def send(self, sender, ticket, text, to=None):
         if to is None:

@@ -1,8 +1,8 @@
 """以临时控制目录和虚拟游戏快照验证派单与撤销。"""
 import json
 from pathlib import Path
-import tempfile
-from threading import Barrier, Event
+from threading import Barrier, Event, get_ident
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -11,6 +11,7 @@ import farm_crew as crew
 import farm_help as desk
 from farm_pot_order import tend
 from stardew_plugin import Stardew
+from test_farm_arrival import HelpGame
 
 
 def order(key, seat, x):
@@ -21,17 +22,14 @@ def order(key, seat, x):
 
 class DispatchTest(unittest.TestCase):
     def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(patch.multiple(crew, ROOT=self.root, STOP=self.root / "crew.stop", SAVE="demo"))
-        self.enterContext(patch.object(tempfile, "tempdir", str(self.root)))
-        self.game = {"day": 4, "time": "09:00", "saveFolder": "demo",
-                     "players": [{"id": seat, "active": True, "state": {"name": name}}
-                                 for seat, name in crew.SEATS.items()]}
-        self.check = self.enterContext(patch.object(crew, "check", return_value=(self.game, {}, {})))
+        self.enterContext(patch.multiple(crew, SAVE="demo", HOST="host"))
         self.ask = self.enterContext(patch.object(desk, "decide", return_value=("接手", "好")))
         self.say = self.enterContext(patch.object(desk, "say"))
         self.a, self.b = order("a", "p2", 2), order("b", "p3", 3)
-        self.host = {"save": "demo", "help": self.b["ticket"], "orders": [self.a, self.b]}
+        self.game = HelpGame(self,self.b["ticket"])
+        self.root = crew.ROOT
+        self.host = self.game.frame
+        self.host.update(orders=[self.a,self.b])
         self.startup = {"save": "demo", "help": None, "orders": []}
         self.arrivals = []
 
@@ -48,6 +46,8 @@ class DispatchTest(unittest.TestCase):
             return self.host
         if name == "stardew.arrive":
             self.arrivals.append(args[:2])
+            at = args[1]["at"]
+            self.game.seats[args[0]].update(map=at["map"],tile=[at["x"],at["y"]])
             return {"status": "arrived", "text": "到了"}
         if name == "stardew.tend":
             return tend(*args)
@@ -55,12 +55,31 @@ class DispatchTest(unittest.TestCase):
 
     def run_listener(self, tick):
         # 只替换主循环的时钟，工作线程可正常等待。
-        clock = SimpleNamespace(sleep=tick)
+        owner = get_ident()
+        def sleep(delay):
+            if get_ident() == owner and delay == .5:
+                tick(delay)
+            else:
+                time.sleep(delay)
+        clock = SimpleNamespace(sleep=sleep, time_ns=time.time_ns)
         with patch.object(desk, "time", clock):
             desk.listen(self.dispatch, move=True)
 
     def status(self):
         return json.loads((self.root / "crew-status.json").read_text(encoding="utf8"))
+
+    def test_status_recovers_when_an_open_reader_delays_replace(self):
+        original = Path.replace
+        attempts = []
+        def replace(source, destination):
+            attempts.append(destination)
+            if len(attempts) == 1:
+                raise PermissionError("reader busy")
+            return original(source,destination)
+        with patch.object(Path,"replace",replace):
+            jobs = desk.Dispatcher(self.dispatch,True,{})
+        self.assertEqual(self.status(),jobs.status)
+        self.assertEqual(len(attempts),2)
 
     def test_both_seats_work_concurrently_and_receive_their_own_receipt(self):
         together = Barrier(2, timeout=2)
@@ -70,7 +89,8 @@ class DispatchTest(unittest.TestCase):
             together.wait()
             return "接手", "好"
 
-        def speak(seat, text):
+        def speak(order, text):
+            seat = order.seat
             if text == seat + " 已补饵":
                 done[seat].set()
 
@@ -183,7 +203,7 @@ class DispatchTest(unittest.TestCase):
         self.ask.side_effect = decide
         self.say.side_effect = lambda seat, text: done.set()
         self.run_listener(tick)
-        self.say.assert_called_once_with("p3", "婉拒 · p3")
+        self.assertEqual([(c.args[0].seat,c.args[1]) for c in self.say.call_args_list],[("p3","婉拒 · p3")])
         self.assertEqual(self.status()["p3"]["id"], "ordinary")
 
     def test_reassignment_cancels_old_work_and_paused_orders_wait(self):
@@ -213,23 +233,24 @@ class DispatchTest(unittest.TestCase):
                 crew.STOP.touch()
 
         self.ask.side_effect = decide
-        self.say.side_effect = lambda seat, text: after.set() if seat == "p3" else None
+        self.say.side_effect = lambda order, text: after.set() if order.seat == "p3" else None
         self.run_listener(tick)
-        self.say.assert_called_once_with("p3", "婉拒 · p3")
+        self.assertEqual([(c.args[0].seat,c.args[1]) for c in self.say.call_args_list],[("p3","婉拒 · p3")])
         self.assertEqual(self.status()["p2"]["stage"], "cancelled")
 
     def test_no_old_mirror_fallback_on_removal_pause_save_change_night_or_stop(self):
         ticket = self.a["ticket"]
         self.startup = None
-        self.assertTrue(desk.current(self.dispatch, "p2", ticket, move=True))
+        order = desk.HelpOrder("p2",ticket,lambda:True,lambda:self.dispatch("stardew.host"))
+        self.assertTrue(order.current())
         self.host["help"] = ticket
         for change in (dict(orders=[]), dict(paused=True), dict(save="other"), dict(time=2200)):
             with self.subTest(change=change), patch.dict(self.host, change):
-                self.assertFalse(desk.current(self.dispatch, "p2", ticket, move=True))
-        with patch.dict(self.game, time="22:00"):
-            self.assertFalse(desk.current(self.dispatch, "p2", ticket, move=True))
+                self.assertFalse(order.current())
+        with patch.dict(self.game.night,waiting=True,readyCheck=True,due=True):
+            self.assertFalse(order.current())
         crew.STOP.touch()
-        self.assertFalse(desk.current(self.dispatch, "p2", ticket, move=True))
+        self.assertFalse(order.current())
 
     def test_pot_query_exposes_host_state_separately_from_local_estimate(self):
         plugin = Stardew()
@@ -253,11 +274,9 @@ class DispatchTest(unittest.TestCase):
     def test_game_pause_during_tending_releases_marker_immediately(self):
         self.startup = None
         ticket = self.a["ticket"]
-        self.check.side_effect = [(self.game, {}, {}), RuntimeError("游戏已暂停")]
-        with patch("farm_pot_order.time.sleep") as wait:
-            result = tend("p2", ticket, lambda: desk.current(self.dispatch, "p2", ticket, move=True),
-                          lambda: self.host)
+        order = desk.HelpOrder("p2",ticket,lambda:True,self.game.read)
+        with patch("farm_pot_order.time.sleep",side_effect=lambda _:self.host.update(paused=True)) as wait:
+            result = tend("p2",ticket,order.current,self.game.read)
         wait.assert_called_once()
-        self.check.assert_called_with("p2", wait=False)
         self.assertEqual(result["status"], "cancelled")
         self.assertFalse(list(self.root.glob("*.ready")))

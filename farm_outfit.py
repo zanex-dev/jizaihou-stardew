@@ -3,6 +3,7 @@ from collections import Counter
 
 import farm_crew as crew
 import farm_tasks as tasks
+from farm_gateway import Gateway
 
 
 MATERIALS = {"(O)390": "石头", "(O)388": "木材", "(O)771": "纤维", "(O)92": "树液",
@@ -23,16 +24,20 @@ def _depot(frame, expected=None):
     if (key["map"] != "Farm" or not key["stamp"] or not _point([key["x"], key["y"]])
             or expected is not None and key != expected):
         raise RuntimeError("未指定农场补给箱或箱子已变化，请重新核对。")
-    if box.get("locked") is not False:
-        raise RuntimeError("补给箱正在使用中。")
+    if box.get("locked") is not False or box.get("syncing") is not False:
+        raise RuntimeError("补给箱正在使用中或仍在同步。")
     return key
 
 
 def _bag(frame, view):
-    bags = [b["items"] for b in frame.get("bags", ()) if b["name"] == view["name"]]
-    if len(bags) != 1:
+    # 出行和日程共用同一份分屏快照。房主 bags 只含部分类型，且栈标记属于另一屏。
+    seats = [s for s, name in crew.SEATS.items() if name == view.get("name")]
+    if len(seats) != 1 or view.get("seat", seats[0]) != seats[0]:
         raise RuntimeError("未核实本席背包。")
-    return bags[0]
+    local = Gateway(lambda: frame).view(seats[0])
+    if local["seatConflict"] or local.get("map") != view.get("map"):
+        raise RuntimeError("本席位置或身份变化。")
+    return tasks.inventory(local)
 
 
 def _stack(row, limit):
@@ -43,16 +48,27 @@ def _stack(row, limit):
 
 
 def _ordinary(rows, ident):
-    # MCP 按名称和品质匹配。若同名存在任务物品或其他 ID，不能只靠名字指定其中一堆。
     group = [i for i in rows if i["id"] == ident and i["quality"] == 0]
-    if not group or any(i.get("safe") is not True or not i.get("stamp") or not 0 < i["count"] <= 999 for i in group):
-        return []
-    labels = {i["displayName"].strip().casefold() for i in group}
-    if len(labels) != 1 or labels.intersection(("", "everything", "all")):
-        return []
-    if any(i["id"] != ident and (i["displayName"].casefold() in labels or i["name"].casefold() in labels) for i in rows):
+    if any(i.get("safe") is not True or i.get("plain") is not True or not i.get("stamp")
+           or not 0 < i["count"] <= 999 for i in group):
         return []
     return group
+
+
+def _carried(bag, target, count):
+    rows = [i for i in bag if i["stamp"] == target["stamp"]]
+    if not count:
+        return not rows
+    return (len(rows) == 1 and rows[0]["slot"] == target["slot"] and rows[0]["count"] == count
+            and _ordinary(rows, target["id"]) == rows)
+
+
+def check_remaining(bag, supplies, evidence):
+    for key, used in (("food", "eaten"), ("stairs", "placed")):
+        target, n = supplies[key], evidence.get(used)
+        if (type(n) is not int or not 0 <= n <= (target["limit"] if target else 0)
+                or target and not _carried(bag, target, target["count"] - n)):
+            raise RuntimeError("离矿后的食物、楼梯消耗或原堆余量未核实，请接管。")
 
 
 def _cargo(bag, box):
@@ -69,7 +85,7 @@ def _cargo(bag, box):
         need = max(0, quantity - sum(999-i["count"] for i in existing))
         slots = (need+998)//999
         if free >= slots:
-            result.append(dict(id=ident, label=group[0]["displayName"], quantity=quantity,
+            result.append(dict(id=ident, quantity=quantity,
                                stacks=[[i["slot"], i["stamp"], i["count"]] for i in group]))
             free -= slots
     return result
@@ -80,10 +96,11 @@ def plan(frame, view, opts):
     supply = dict(deposit=[], food=None, stairs=None, pickup=None)
     key = None
     room = route["space"]
+    bag = _bag(frame, view)
     if opts["store"]:
         key = _depot(frame)
         box = frame["depot"]
-        bag = _bag(frame, view)
+        tasks._items(box, bag=False)
         supply["deposit"] = _cargo(bag, box)
         emptied = [slot for row in supply["deposit"] for slot, _, _ in row["stacks"]]
         room += len(emptied)
@@ -94,12 +111,16 @@ def plan(frame, view, opts):
                 or type(cap) is not int or cap < 1):
             raise RuntimeError("放梯限长程，请核对本席楼梯上限和工具栏的楼梯。")
         supply["stairs"] = _stack(stairs, min(29, cap))
+        if not _carried(bag, stairs, stairs["count"]):
+            raise RuntimeError("楼梯与背包不符。")
 
     if opts["meal"]:
         limit = MEALS[opts["mode"]]
         if route.get("canEat") is not True:
             raise RuntimeError("当前不能进食，未授权改用其他物品。")
         foods = [_stack(f, limit) for f in route.get("foods", ()) if f["id"] in FOODS]
+        if any(not _carried(bag, f, f["count"]) for f in foods):
+            raise RuntimeError("食物与背包不符。")
         chosen = max(foods, key=lambda f: f["limit"], default=None)
         if key and (not chosen or chosen["limit"] < limit):
             # 新取的沙拉必须直接进入工具栏，不能挤占最后一个采矿空格。
@@ -114,7 +135,7 @@ def plan(frame, view, opts):
                 if add > 0 and (not chosen or before+add > chosen["limit"]):
                     chosen = dict(id=SALAD, slot=held[0]["slot"] if held else min(free),
                                   stamp=held[0]["stamp"] if held else None, count=before+add, limit=before+add)
-                    supply["pickup"] = dict(id=SALAD, label=salads[0]["displayName"], quantity=add,
+                    supply["pickup"] = dict(id=SALAD, quantity=add, slot=salads[0]["slot"], count=salads[0]["count"],
                                             stamp=salads[0]["stamp"])
         if not chosen:
             raise RuntimeError("请在工具栏准备普通沙拉或野外零食，补给时还需留足空格。")
@@ -146,7 +167,10 @@ def matches(button, supplies):
     return all(button.get(k) == supplies[k] for k in ("food", "stairs"))
 
 
-def check(route, supplies):
+def check(route, supplies, bag):
+    for target in (supplies["food"], supplies["stairs"]):
+        if target and not _carried(bag, target, target["count"]):
+            raise RuntimeError("工具栏物资与原堆不符。")
     if supplies["food"]:
         food = supplies["food"]
         if (route.get("canEat") is not True or not any(f["id"] == food["id"] and _stack(f, food["limit"]) == food
@@ -158,116 +182,107 @@ def check(route, supplies):
             raise RuntimeError("工具栏中的楼梯或放梯上限已变化。")
 
 
-def _beside(trip):
-    slots = tasks._inventory(trip.seat, trip.catalog)
-    frame, view = trip.frame()
-    key = _depot(frame, trip.grant["depot"])
-    p = [view["route"]["x"], view["route"]["y"]]
-    if (view["map"] != "Farm" or not view["route"]["ready"] or p not in frame["depot"]["stands"]
-            or max(abs(p[0]-key["x"]), abs(p[1]-key["y"])) != 1):
+def _beside(frame, view, key):
+    _depot(frame, key)
+    row, box = view["native"], frame["depot"]
+    tile = [key["x"], key["y"]]
+    if (row["map"] != "Farm" or row["tile"] not in box["stands"]
+            or max(abs(a-b) for a,b in zip(row["tile"], tile)) != 1):
         raise RuntimeError("未核实本席就在指定补给箱旁。")
-    bag = _bag(frame, view)
-    if any(i["slot"] not in slots or slots[i["slot"]][0] not in (i["name"], i["displayName"])
-           or slots[i["slot"]][1:] != (i["count"], tasks.QUALITIES.get(i["quality"])) for i in bag):
-        raise RuntimeError("背包格位、物品或数量未能核实。")
-    inventory = Counter()
-    for name, count, quality in slots.values():
-        inventory[name, quality] += count
-    return frame["depot"], bag, view["route"], inventory
+    return box, tasks.chest_at(row, tile), tasks.inventory(row)
 
 
-def _transfer(trip, move, action):
-    taking = action == "take"
-    seat, catalog = trip.seat, trip.catalog
-    ident, label, n = move["id"], move["label"], move["quantity"]
-    trip.at("Farm")
-    if not crew.call(seat, "think", catalog=catalog, text="I will check the designated farm chest and my pack.")[1]:
-        raise RuntimeError("未确认本席整理任务。")
-    trip.at("Farm")
-    box, bag, route, carried = _beside(trip)
-    if taking:
-        stock = _ordinary(box["items"], SALAD)
-        if (len(stock) != 1 or stock[0]["stamp"] != move["stamp"] or stock[0]["count"] < n
-                or stock[0]["displayName"] != label):
-            raise RuntimeError("补给箱里的普通沙拉已变化。")
-        target = trip.supplies["food"]
-        held = [f for f in route.get("foods", ()) if f["id"] == SALAD]
-        if (route.get("canEat") is not True
-                or len([i for i in bag if i["id"] == SALAD and i["quality"] == 0]) != len(held)
-                or (target["stamp"] and held != [dict(id=SALAD, slot=target["slot"], stamp=target["stamp"],
-                                                      count=target["count"]-n)])
-                or (not target["stamp"] and (held or route["space"] < 2 or target["slot"] not in route["freeToolbar"]))):
-            raise RuntimeError("预定沙拉格或可用空间已变化。")
-    elif move not in _cargo(bag, box):
-        raise RuntimeError("待存入物品或补给箱空间已变化。")
-    x, y = box["x"], box["y"]
-    text, ok = crew.call(seat, "chest", action=action, x=x, y=y, item=label, quality="normal", quantity=n,
-                         catalog=catalog, reason="Take ordinary salad" if taking else "Store ordinary materials")
-    prefix = f"Took {n}x {label} (normal) from " if taking else f"Stored {n}x {label} (normal) in "
-    if not ok or not text.startswith(prefix) or f" at ({x},{y})." not in text.partition("\n")[0]:
-        raise RuntimeError("存取回执不明，未重试，请核对补给箱和背包。")
-
-    # 过场只等回读。物品总数必须在背包和箱内等量反向变化。
+def _transfer(trip, frame, view, stack, n, dest, *, taking=False):
+    row = view["native"]
+    key = trip.grant["depot"]
+    tile = [key["x"], key["y"]]
+    box, local, bag = _beside(frame, view, key)
+    op = "depot_take" if taking else "depot_store"
+    result = tasks.move_locked(trip.client, row, op, tile, stack, n, dest_slot=dest,
+                               team=trip.team_manual, stop=trip.changed)
+    if result["status"] != "done" or result["delta"] != n:
+        raise RuntimeError("存取未核实，未重试，请核对补给箱和背包。" + result["reason"])
+    change = Counter({(stack["id"], "normal"): n if taking else -n})
     before, old = tasks._counts(bag), tasks._counts(box["items"])
-    change = Counter({(ident, "normal"): n if taking else -n})
+    landed = result["evidence"]["destAfter"]
 
-    def settled(_):
-        current, who = trip.frame()
-        if (current.get("depot") or {}).get("locked"):
+    def settled(current, who):
+        host = current.get("depot") or {}
+        if host.get("locked") or host.get("syncing"):
             return False
-        _depot(current, trip.grant["depot"])
-        gained = tasks._counts(_bag(current, who))
+        _depot(current, key)
+        native, route = who["native"], who["route"]
+        if not trip.free(who) or native["phase"] != "ready":
+            return False
+        _, chest, held = _beside(current, who, key)
+        if chest["stamp"] != local["stamp"]:
+            raise RuntimeError("补给箱已更换。")
+        # move_locked 已验本席两端每个格位；继续等房主看到相同余量、本席工具栏同步。
+        gained, lost = tasks._counts(held), old.copy()
         gained.subtract(before)
-        lost = old.copy()
-        lost.subtract(tasks._counts(current["depot"]["items"]))
-        if not gained == change == lost:
+        lost.subtract(tasks._counts(host["items"]))
+        if (gained != change or lost != change or tasks._counts(host["items"]) != tasks._counts(chest["items"])
+                or route["space"] != native["space"]
+                or route["freeToolbar"] != [s for s in native["emptySlots"] if s < 12]):
             return False
-        if taking:
-            return any(f["slot"] == target["slot"] and f["id"] == SALAD and f["count"] == target["count"]
-                       for f in who["route"].get("foods", ()))
-        # 分屏的工具栏与房主背包分开刷新。下一笔取沙拉前必须看到本席实际腾出的格子。
-        free = who["route"].get("freeToolbar", ())
-        return (who["route"]["space"] == route["space"] + len(move["stacks"])
-                and all(slot >= 12 or slot in free for slot, _, _ in move["stacks"]))
+        return not taking or landed in route["foods"] and _carried(held, landed, landed["count"])
 
-    trip.at("Farm", seconds=6, arrived=settled, reason="背包、工具栏与物资箱未同步，未重试，请核对本次存取。")
-    _, _, route, after = _beside(trip)
-    after.subtract(carried)
-    if after != Counter({(label, "normal"): n if taking else -n}):
-        raise RuntimeError("本席背包实数未能核实，未重试，请核对存取结果。")
+    trip.wait(settled, 6, "背包、工具栏与补给箱未同步，未重试，请核对本次存取。")
     if taking:
-        row = next((f for f in route.get("foods", ()) if f["slot"] == target["slot"]), None)
-        if (not row or row["id"] != SALAD or row["count"] != target["count"]
-                or target["stamp"] and row["stamp"] != target["stamp"]):
-            raise RuntimeError("沙拉未进入预定工具栏格，请手动核对。")
-        trip.supplies["food"] = _stack(row, target["limit"])
-    trip.report(("取出" if taking else "存入") + f"{label} ×{n}，已核对背包和补给箱。")
+        trip.supplies["food"] = _stack(landed, trip.supplies["food"]["limit"])
+    trip.report(("取出" if taking else "存入") + f"{FOODS.get(stack['id']) or MATERIALS[stack['id']]} ×{n}，已核对背包和补给箱。")
 
 
 def visit(trip, *, returning=False):
+    key, supplies = trip.grant["depot"], trip.supplies
     frame, view = trip.at("Farm")
-    if returning and frame["time"] >= 2200:
-        trip.report("已到 22:00，跳过卸货，保留随身物资。")
+    if returning and trip.late(frame):
+        trip.report("已到收工时间，跳过卸货，保留随身物资。")
         return
-    _depot(frame, trip.grant["depot"])
-    box, supplies = frame["depot"], trip.supplies
-    cargo = _cargo(_bag(frame, view), box)
+    _depot(frame, key)
+    box = frame["depot"]
+    cargo = _cargo(tasks.inventory(view["native"]), box)
     if not returning and cargo != supplies["deposit"]:
         raise RuntimeError("出发前的背包或箱内空间变化，请重新预览。")
     pickup = None if returning else supplies["pickup"]
     if not cargo and not pickup:
         return
-    p = [view["route"]["x"], view["route"]["y"]]
-    if p not in box["stands"]:
+    if view["native"]["tile"] not in box["stands"]:
         target = box.get("stand")
         if not _point(target) or target not in box["stands"]:
             raise RuntimeError("指定补给箱旁没有可用站位。")
         trip.walk("Farm", target)
-        trip.at("Farm", arrived=lambda v: [v["route"]["x"], v["route"]["y"]] in box["stands"])
     for move in cargo:
-        if returning and trip.frame()[0]["time"] >= 2200:
-            trip.report("已到 22:00，剩下的物资留在背包。")
-            return
-        _transfer(trip, move, "store")
+        for slot, stamp, left in move["stacks"]:
+            while left:
+                frame, view = trip.at("Farm")
+                if returning and trip.late(frame):
+                    trip.report("已到收工时间，剩下的物资留在背包。")
+                    return
+                _, chest, bag = _beside(frame, view, key)
+                source = next((i for i in _ordinary(bag, move["id"]) if i["slot"] == slot), None)
+                if not source or source["stamp"] != stamp or source["count"] != left:
+                    raise RuntimeError("待存入物品或数量变化，请重新核对。")
+                # 一张单只许挪到一个格。优先补上旧堆，剩余数量仍绑定原格、原实例。
+                dest = next((i for i in _ordinary(chest["items"], move["id"]) if i["count"] < i["maxStack"]), None)
+                n = min(left, dest["maxStack"] - dest["count"]) if dest else left
+                _transfer(trip, frame, view, source, n, dest["slot"] if dest else None)
+                left -= n
     if pickup:
-        _transfer(trip, pickup, "take")
+        frame, view = trip.at("Farm")
+        host, chest, bag = _beside(frame, view, key)
+        stock, local = _ordinary(host["items"], SALAD), _ordinary(chest["items"], SALAD)
+        n = pickup["quantity"]
+        if (len(stock) != 1 or len(local) != 1 or host["stock"].get(SALAD) != pickup["count"]
+                or any(stock[0][k] != pickup[k] for k in ("stamp", "slot", "count"))
+                or any(local[0][k] != pickup[k] for k in ("slot", "count"))):
+            raise RuntimeError("补给箱里的普通沙拉已变化。")
+        target, route = supplies["food"], view["route"]
+        held = [f for f in route["foods"] if f["id"] == SALAD]
+        before = target["count"] - n
+        if (route.get("canEat") is not True or len([i for i in bag if i["id"] == SALAD and i["quality"] == 0]) != len(held)
+                or before and (not _carried(bag, target, before) or held != [dict(id=SALAD, slot=target["slot"],
+                                                                                 stamp=target["stamp"], count=before)])
+                or not before and (held or route["space"] < 2 or target["slot"] not in route["freeToolbar"])):
+            raise RuntimeError("预定沙拉格或可用空间已变化。")
+        _transfer(trip, frame, view, local[0], n, target["slot"], taking=True)

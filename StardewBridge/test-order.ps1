@@ -86,6 +86,7 @@ namespace StardewBridge {
                 Screen("Codex"); Assert(Pick()==null,"non-host");
                 Screen("Host"); Assert(Pick("unknown")==null && PotOrder.Select("../","auto",3,4)==null,"invalid order");
                 var a=Pick("p2"); Assert(a!=null && a.Receipt==null,"selection");
+                Assert(System.Text.Json.JsonSerializer.SerializeToElement(a.Snapshot()).GetProperty("owner").GetString()=="2","order owner");
                 Assert(System.Text.Json.JsonSerializer.Serialize(a.Target)=="{\"x\":3,\"y\":4}","target");
                 Screen("Codex"); a.Tick(); Assert(a.Receipt==null,"missing file");
                 File.WriteAllText(p2,"x"); a.Tick(); Assert(a.Receipt==null,"nonempty file");
@@ -112,6 +113,10 @@ namespace StardewBridge {
                 Assert(a.Receipt!=null,"missing pot receipt");
                 Screen("Host"); a=Pick(); Screen("Codex"); Game1.timeOfDay=2200; a.Tick();
                 Assert(a.Receipt!=null && CrabPots.Calls==2,"different owner, wrong map, missing pot or bedtime");
+                Game1.timeOfDay=1000; Screen("Host"); a=Pick(); Screen("Codex");
+                Game1.player.TilePoint=new(3,3); a.Tick();
+                Assert(a.Receipt!=null && CrabPots.Calls==2,"left assigned shore after marker");
+                Game1.timeOfDay=2200;
                 Screen("Host",3); Assert(Pick()==null,"no late order");
                 Game1.timeOfDay=1000; a=Pick("p3"); Screen("Codex",3); a.Tick();
                 Assert(a.Receipt==null,"p3 directed");

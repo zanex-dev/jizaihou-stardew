@@ -1,0 +1,132 @@
+{
+  "source": "synthetic",
+  "jobs": [
+    {
+      "v": 1, "kind": "job", "save": "fixture", "session": "0123456789abcdef0123456789abcdef",
+      "day": 0, "routine": "round-example", "seat": "p2", "farmer": "202", "manual": 0, "seq": 7,
+      "request": "10000000000000000000000000000007", "grant": "job-grant-example", "expires": 1007000,
+      "op": "water", "args": {"owner": "p2", "map": "Farm", "tile": [3, 7]}
+    },
+    {
+      "v": 1, "kind": "job", "save": "fixture", "session": "0123456789abcdef0123456789abcdef",
+      "day": 0, "routine": "round-example", "seat": "p2", "farmer": "202", "manual": 0, "seq": 8,
+      "request": "10000000000000000000000000000008", "grant": "job-grant-example", "expires": 1007000,
+      "op": "water", "args": {"owner": "p2", "map": "Farm", "tile": [4, 7]}
+    },
+    {
+      "v": 1, "kind": "job", "save": "fixture", "session": "0123456789abcdef0123456789abcdef",
+      "day": 0, "routine": "round-example", "seat": "p2", "farmer": "202", "manual": 0, "seq": 9,
+      "request": "10000000000000000000000000000009", "grant": "job-grant-example", "expires": 1007000,
+      "op": "water", "args": {"owner": "p2", "map": "Farm", "tile": [5, 7]}
+    },
+    {
+      "v": 1, "kind": "job", "save": "fixture", "session": "0123456789abcdef0123456789abcdef",
+      "day": 0, "routine": "round-example", "seat": "p2", "farmer": "202", "manual": 0, "seq": 10,
+      "request": "10000000000000000000000000000010", "grant": "job-grant-example", "expires": 1007000,
+      "op": "water", "args": {"owner": "p2", "map": "Farm", "tile": [6, 7]}
+    }
+  ],
+  "receipts": [
+    {
+      "save": "fixture", "session": "0123456789abcdef0123456789abcdef", "day": 0, "routine": "round-example",
+      "seat": "p2", "farmer": "202", "manual": 0, "seq": 7, "request": "10000000000000000000000000000007",
+      "op": "water", "status": "completed", "reason": "watered",
+      "done": [[3, 7]], "skipped": [], "remaining": [], "unknown": [],
+      "evidence": {"map": "Farm", "tile": [3, 7], "beforeSample": 41, "afterSample": 42,
+                   "dryBefore": true, "attempted": true, "actorConfirmed": true, "wetAfter": true}
+    },
+    {
+      "save": "fixture", "session": "0123456789abcdef0123456789abcdef", "day": 0, "routine": "round-example",
+      "seat": "p2", "farmer": "202", "manual": 0, "seq": 8, "request": "10000000000000000000000000000008",
+      "op": "water", "status": "completed", "reason": "already_wet",
+      "done": [], "skipped": [[4, 7]], "remaining": [], "unknown": [],
+      "evidence": {"map": "Farm", "tile": [4, 7], "beforeSample": 43, "dryBefore": false, "attempted": false}
+    },
+    {
+      "save": "fixture", "session": "0123456789abcdef0123456789abcdef", "day": 0, "routine": "round-example",
+      "seat": "p2", "farmer": "202", "manual": 0, "seq": 9, "request": "10000000000000000000000000000009",
+      "op": "water", "status": "interrupted", "reason": "effect_unconfirmed",
+      "done": [], "skipped": [], "remaining": [], "unknown": [[5, 7]],
+      "evidence": {"map": "Farm", "tile": [5, 7], "beforeSample": 44, "dryBefore": true, "attempted": true}
+    },
+    {
+      "save": "fixture", "session": "0123456789abcdef0123456789abcdef", "day": 0, "routine": "round-example",
+      "seat": "p2", "farmer": "202", "manual": 0, "seq": 10, "request": "10000000000000000000000000000010",
+      "op": "water", "status": "blocked", "reason": "out_of_energy",
+      "done": [], "skipped": [], "remaining": [[6, 7]], "unknown": [],
+      "evidence": {"map": "Farm", "tile": [6, 7], "beforeSample": 45, "dryBefore": true, "attempted": false}
+    }
+  ],
+  "expected": {"done": [[3, 7]], "skipped": [[4, 7]], "remaining": [[6, 7]], "unknown": [[5, 7]]},
+  "cases": {
+    "watered": {
+      "op": "water", "args": {"owner": "p2", "map": "Farm", "tile": [3, 7]},
+      "receipt": {
+        "ok": true, "text": "(3,7) watered", "status": "completed",
+        "done": [[3, 7]], "skipped": [], "remaining": [], "unknown": [],
+        "evidence": {"map": "Farm", "beforeSample": 41, "afterSample": 42,
+                     "dryBefore": true, "wetAfter": true, "actorConfirmed": true}
+      }
+    },
+    "water_interrupted": {
+      "op": "water", "args": {"owner": "p2", "map": "Farm", "tile": [3, 7]},
+      "receipt": {
+        "ok": true, "text": "浇水中断，结果不明", "status": "interrupted",
+        "done": [], "skipped": [], "remaining": [], "unknown": [[3, 7]],
+        "evidence": {"map": "Farm", "beforeSample": 50, "attempted": true, "dryBefore": true}
+      }
+    },
+    "already_wet": {
+      "op": "water", "args": {"owner": "p2", "map": "Farm", "tile": [3, 7]},
+      "receipt": {
+        "ok": true, "text": "跳过，已无水可浇", "status": "completed",
+        "done": [], "skipped": [[3, 7]], "remaining": [], "unknown": [],
+        "evidence": {"map": "Farm", "beforeSample": 51, "attempted": false, "dryBefore": false}
+      }
+    },
+    "nothing_to_harvest": {
+      "op": "harvest", "args": {"owner": "p2", "map": "Farm", "tile": [3, 7]},
+      "receipt": {
+        "ok": true, "text": "没有收获", "status": "completed",
+        "done": [], "skipped": [[3, 7]], "remaining": [], "unknown": [],
+        "evidence": {"map": "Farm", "beforeSample": 52, "attempted": false, "readyBefore": false}
+      }
+    },
+    "harvest_interrupted": {
+      "op": "harvest", "args": {"owner": "p2", "map": "Farm", "tile": [3, 7]},
+      "receipt": {
+        "ok": true, "text": "采收中断", "status": "interrupted",
+        "done": [], "skipped": [], "remaining": [], "unknown": [[3, 7]],
+        "evidence": {"map": "Farm", "beforeSample": 53, "attempted": true, "readyBefore": true}
+      }
+    },
+    "harvested": {
+      "op": "harvest", "args": {"owner": "p2", "map": "Farm", "tile": [3, 7]},
+      "receipt": {
+        "ok": true, "text": "采收到蓝莓，原有物品堆数量增加", "status": "completed",
+        "done": [[3, 7]], "skipped": [], "remaining": [], "unknown": [],
+        "evidence": {"map": "Farm", "tile": [3, 7], "beforeSample": 54, "afterSample": 55,
+                     "attempted": true, "actorConfirmed": true, "readyBefore": true, "readyAfter": false,
+                     "itemId": "(O)258", "itemDelta": 3}
+      }
+    },
+    "walk_interrupted": {
+      "op": "walk", "args": {"map": "Farm", "tile": [8, 9]},
+      "receipt": {
+        "ok": true, "text": "同图移动中断", "status": "interrupted",
+        "done": [], "skipped": [], "remaining": [], "unknown": [],
+        "evidence": {"map": "Farm", "tile": [7, 9], "beforeSample": 56, "afterSample": 57,
+                     "actorConfirmed": true}
+      }
+    },
+    "travel_interrupted": {
+      "op": "travel", "args": {"map": "Town", "tile": [0, 54]},
+      "receipt": {
+        "ok": true, "text": "过门中断", "status": "interrupted",
+        "done": [], "skipped": [], "remaining": [], "unknown": [],
+        "evidence": {"map": "Town", "tile": [0, 54], "beforeSample": 58, "afterSample": 59,
+                     "actorConfirmed": true, "ready": false}
+      }
+    }
+  }
+}

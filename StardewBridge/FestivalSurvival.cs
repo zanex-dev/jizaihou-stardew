@@ -42,6 +42,8 @@ internal sealed partial class Festivals
 
     private Trip trip;
     private string exitReport;
+    private long exitFarmer;
+    private object exitRun;
 
     private string TripStatus()
     {
@@ -130,6 +132,7 @@ internal sealed partial class Festivals
                 health = me.health;
                 strikes = waitForSwing = 0;
                 exitReport = mineNote = danger = null;
+                exitRun=null;
                 digging = true;
                 if (door is Point tile) return EnterSkullCave(me,tile,label);
                 if (op == "retreat") ReturnToExit("按要求撤离");
@@ -320,6 +323,8 @@ internal sealed partial class Festivals
         { FinishMining("离矿问题有变化，请接管"); return; }
         if (!Question(box,"ExitMine","Leave","Do")) return;
         if (!Click(box,0)) { FinishMining("离矿选项未命中，请接管"); return; }
+        exitFarmer=Game1.player.UniqueMultiplayerID;
+        exitRun=TripView(floor-120);
         exitReport = $"{trip.Returning} · 第 {floor-120} 层，挥镐 {strikes} 次，挥剑 {trip.Attacks} 次，进食 {trip.Eaten} 份，放梯 {trip.Placed} 座";
         FinishMining("已选择离矿，请核对是否回到洞口");
     }

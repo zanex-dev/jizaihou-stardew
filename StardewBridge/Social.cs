@@ -30,10 +30,14 @@ internal static class Social
 
     private static bool Single(Farmer f) => !f.isMarriedOrRoommates() && !f.isEngaged();
 
+    // 玩家之间的提议由原版和本人处理，NPC 走访也要让出本席。
+    internal static bool HasProposal(Farmer who) =>
+        who.team.GetIncomingProposal()!=null || who.team.GetOutgoingProposal()!=null;
+
     private static bool CanAsk(Farmer who) =>
         Context.IsPlayerFree && Game1.IsMultiplayer && Game1.CurrentEvent == null && Game1.farmEvent == null
         && Game1.activeClickableMenu == null && who.IsLocalPlayer && who.CanMove && !who.isRidingHorse()
-        && who.team.GetIncomingProposal() == null && who.team.GetOutgoingProposal() == null
+        && !HasProposal(who)
         && who.TemporaryItem == null && who.CurrentItem?.QualifiedItemId == "(O)801" && who.CurrentItem.Stack > 0
         && Single(who);
 

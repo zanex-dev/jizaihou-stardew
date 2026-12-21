@@ -1,48 +1,49 @@
 """在本席责任田按需补水、播种，核对皮埃尔报价并限制整轮购买量。"""
 
 import math
-import re
 
 import farm_crew as crew
+from farm_schedule import can_work
+from farm_gateway import Gateway
 
 # 每季首项保留原默认。与本机游戏原型逐项核对，未知或改价品种不下单。
-_FIELDS = ("id", "name", "days", "price", "regrow", "qty", "value")
+_FIELDS = ("id", "days", "price", "regrow", "qty", "value")
 _SEEDS = {
     "spring": (
-        ("472", "Parsnip Seeds", 4, 20, 0, 1, 35),
-        ("475", "Potato Seeds", 6, 50, 0, 1, 80),
-        ("429", "Jazz Seeds", 7, 30, 0, 1, 50),
-        ("427", "Tulip Bulb", 6, 20, 0, 1, 30),
+        ("472", 4, 20, 0, 1, 35),
+        ("475", 6, 50, 0, 1, 80),
+        ("429", 7, 30, 0, 1, 50),
+        ("427", 6, 20, 0, 1, 30),
     ),
     "summer": (
-        ("484", "Radish Seeds", 6, 40, 0, 1, 90),
-        ("480", "Tomato Seeds", 11, 50, 4, 1, 60),
-        ("481", "Blueberry Seeds", 13, 80, 4, 3, 50),
-        ("482", "Pepper Seeds", 5, 40, 3, 1, 40),
+        ("484", 6, 40, 0, 1, 90),
+        ("480", 11, 50, 4, 1, 60),
+        ("481", 13, 80, 4, 3, 50),
+        ("482", 5, 40, 3, 1, 40),
     ),
     "fall": (
-        ("491", "Bok Choy Seeds", 4, 50, 0, 1, 80),
-        ("488", "Eggplant Seeds", 5, 20, 5, 1, 60),
-        ("492", "Yam Seeds", 10, 60, 0, 1, 160),
-        ("493", "Cranberry Seeds", 7, 240, 5, 2, 75),
+        ("491", 4, 50, 0, 1, 80),
+        ("488", 5, 20, 5, 1, 60),
+        ("492", 10, 60, 0, 1, 160),
+        ("493", 7, 240, 5, 2, 75),
     ),
 }
 
 # 收集包专用。价格字段与桥接快照一致，为种子物品原价的两倍。
-_CORN = ("487", "Corn Seeds", 14, 150, 4, 1, 50)
-_SUNFLOWER = ("431", "Sunflower Seeds", 8, 40, 0, 1, 80)
+_CORN = ("487", 14, 150, 4, 1, 50)
+_SUNFLOWER = ("431", 8, 40, 0, 1, 80)
 _COMMUNITY = {
-    "spring": (("474", "Cauliflower Seeds", 12, 80, 0, 1, 175),),
+    "spring": (("474", 12, 80, 0, 1, 175),),
     "summer": (
-        ("479", "Melon Seeds", 12, 80, 0, 1, 250),
-        ("485", "Red Cabbage Seeds", 9, 100, 0, 1, 260),
-        ("453", "Poppy Seeds", 7, 100, 0, 1, 140),
-        ("455", "Spangle Seeds", 8, 50, 0, 1, 90),
+        ("479", 12, 80, 0, 1, 250),
+        ("485", 9, 100, 0, 1, 260),
+        ("453", 7, 100, 0, 1, 140),
+        ("455", 8, 50, 0, 1, 90),
         _CORN, _SUNFLOWER,
     ),
     "fall": (
-        ("490", "Pumpkin Seeds", 13, 100, 0, 1, 320),
-        ("425", "Fairy Seeds", 12, 200, 0, 1, 290),
+        ("490", 13, 100, 0, 1, 320),
+        ("425", 12, 200, 0, 1, 290),
         _CORN, _SUNFLOWER,
     ),
 }
@@ -62,31 +63,14 @@ def _point(data):
     return None
 
 
-def _stock(worker, seed):
-    if seed["id"] in worker.get("blockedSeeds", ()):
-        return None
-    for stack in worker.get("seeds", ()):
-        if stack.get("id") == seed["id"] or str(stack.get("name")).casefold() == seed["name"].casefold():
-            if (
-                stack.get("id") != seed["id"]
-                or stack.get("name") != seed["name"]
-                or type(stack.get("quality")) is not int
-                or stack.get("quality") != 0
-                or type(stack.get("stack")) is not int
-                or stack["stack"] < 1
-            ):
-                return None
-            return stack["stack"]
-    return 0
-
-
 def _varieties(farm, strategy):
     season, day = _SEEDS.get(farm.get("season")), farm.get("day")
     if not season or type(day) is not int or not 1 <= day <= 28:
         return
     if strategy == "basic":
         seed = farm.get("seed") or {}
-        if tuple(seed.get(k) for k in _FIELDS[:4]) == season[0][:4] and day + seed["days"] <= 28:
+        if (tuple(seed.get(k) for k in _FIELDS[:3]) == season[0][:3] and type(seed["days"]) is int
+                and type(seed["price"]) is int and day + seed["days"] <= 28):
             yield seed, 0
         return
     if strategy == "community":
@@ -99,7 +83,7 @@ def _varieties(farm, strategy):
     entries = [s for s in catalog if isinstance(s, dict)]
     for seed in entries:
         if (tuple(seed.get(k) for k in _FIELDS) not in season
-                or any(type(seed[k]) is not int for k in _FIELDS[2:])
+                or any(type(seed[k]) is not int for k in _FIELDS[1:])
                 or sum(s.get("id") == seed["id"] for s in entries) != 1):
             continue
         remaining = 28 - day - seed["days"]
@@ -124,7 +108,12 @@ def eligible(farm):
 
 
 def _select(worker, farm, strategy, now, left, seen, seat, budget, wet, targets=None):
-    funds = min(budget, worker.get("gold", 0), worker.get("limit", 0))
+    # 农田快照只给出可播种的普通堆。另有受保护的同种物品时禁止买入合并。
+    stacks = worker.get("seeds")
+    if not isinstance(stacks, list) or not all(isinstance(s, dict) for s in stacks):
+        return None
+    amounts = (budget, worker.get("gold"), worker.get("limit"))
+    funds = min(amounts) if all(type(n) is int for n in amounts) else 0
     can_buy = (funds > 0 and left >= (2 if wet else 3) and worker.get("space", 0) > 0
                and ("buy", seat) not in seen and 900 <= now < 1400
                and type(farm.get("day")) is int and farm["day"] % 7 != 3)
@@ -138,15 +127,22 @@ def _select(worker, farm, strategy, now, left, seen, seat, budget, wet, targets=
             cap = min(need, 1 if seed["id"] in _GIANTS else 8)
             if seed["id"] == "485" and (type(farm.get("year")) is not int or farm["year"] < 2):
                 cap = 0  # 第一年可用已有的红叶卷心菜种子，皮埃尔第二年才上架。
-        count = _stock(worker, seed)
-        if count is None:
+        stack = next((s for s in stacks if s.get("id") == seed["id"]), None)
+        if stack and (type(stack.get("slot")) is not int or stack["slot"] < 0
+                      or not isinstance(stack.get("stamp"),str) or not stack["stamp"]
+                      or type(stack.get("quality")) is not int or stack["quality"] != 0
+                      or type(stack.get("stack")) is not int or stack["stack"] < 1
+                      or sum(s.get("slot") == stack["slot"] or s.get("stamp") == stack["stamp"]
+                             for s in stacks) != 1):
             continue
-        buy = min(cap, funds // seed["price"]) if can_buy and not count else 0
-        if not count and not buy:
+        if not stack and seed["id"] in worker.get("blockedSeeds", ()):
             continue
-        priority = (strategy in ("stock", "community") and count > 0, margin, count > 0, -seed["price"])
+        buy = min(cap, funds // seed["price"]) if can_buy and not stack else 0
+        if not stack and not buy:
+            continue
+        priority = (strategy in ("stock", "community") and bool(stack), margin, bool(stack), -seed["price"])
         if best is None or priority > rank:
-            best, rank = (seed, count, buy), priority
+            best, rank = (seed, stack, buy), priority
     return best
 
 
@@ -164,7 +160,7 @@ def _till_next(seat, worker, farm, plot, seen):
         if not y <= py <= b:
             continue
         for px in range(max(x, start), min(r, end) + 1):
-            if ("till", (px, py)) in seen:
+            if ("till", (px, py)) in seen or not can_work(worker, (px, py)):
                 continue
             candidate = (abs(px - here[0]) + abs(py - here[1]), px, py)
             if best is None or candidate < best:
@@ -188,7 +184,7 @@ def extra(seat, worker, farm, plot, opts, now, left, seen, budget):
     x, y, r, b = plot
 
     def own(p):
-        return p and x <= p[0] <= r and y <= p[1] <= b
+        return p and x <= p[0] <= r and y <= p[1] <= b and can_work(worker, p)
 
     empty, weeds = {}, {}
     if opts.get("sow") is True:
@@ -224,8 +220,8 @@ def extra(seat, worker, farm, plot, opts, now, left, seen, budget):
         )
         if dry or ((prepare or False in empty.values()) and choice and remaining >= (3 if available else 4)):
             point = _point(worker.get("refill"))
-            if point or worker.get("x") is None:
-                return dict(action="refill", owner=seat, tile=list(point) if point else None)
+            if point and can_work(worker, point):
+                return dict(action="refill", owner=seat, tile=list(point))
 
     if not available and not buy:
         if opts.get("till") is True and strategy != "community":
@@ -233,7 +229,7 @@ def extra(seat, worker, farm, plot, opts, now, left, seen, budget):
         return None
     if prepare:
         return prepare if water else None
-    common = dict(owner=seat, id=seed["id"], name=seed["name"])
+    common = dict(owner=seat, id=seed["id"], name=seed.get("name") or seed["id"])
     here = _point(worker)
 
     def priority(p):
@@ -248,7 +244,8 @@ def extra(seat, worker, farm, plot, opts, now, left, seen, budget):
         if actions < 1 + dry or fills < dry:
             continue
         if available:
-            return dict(action="sow", tile=list(p), stock=available, **common)
+            return dict(action="sow", tile=list(p), stock=available["stack"], slot=available["slot"],
+                        stamp=available["stamp"], **common)
         actions -= 1 + dry
         fills -= dry
         qty += 1
@@ -257,108 +254,145 @@ def extra(seat, worker, farm, plot, opts, now, left, seen, budget):
     return None
 
 
-def matches(task, text):
-    lines = text.splitlines()
-    if not lines or not re.fullmatch(r"Shop SeedShop — you have [0-9]+g", lines[0].strip()):
-        return False
-    name = task["name"]
-    rows = [line.strip() for line in lines[1:] if line.strip().partition(":")[0].casefold() == name.casefold()]
-    return rows == [f"{name}: {task['price']}g"]
+def _tile(value):
+    return isinstance(value, list) and len(value) == 2 and all(type(n) is int and 0 <= n <= 300 for n in value)
 
 
-def interrupted_on_farm(tool, text):
-    reason = text.partition("\n")[0]
-    return reason.startswith(f"Interrupted: your {tool} was stopped at Farm ") and " came into view." in reason
+def _counter(shop):
+    for pair in shop.get("counters") or ():
+        if not isinstance(pair, dict):
+            continue
+        tile, stand = pair.get("tile"), pair.get("stand")
+        if _tile(tile) and _tile(stand) and sum(abs(x-y) for x,y in zip(tile,stand)) == 1:
+            return pair
 
 
-def till(seat, task, catalog):
-    """调用前由日程控制器再次核对当日田况。till_area 会先清障，这里只用原版锄头一格。"""
-    tile = task.get("tile")
-    if (seat not in crew.PLOTS or seat == "p1" or task.get("owner") != seat or task.get("action") != "till"
-            or not isinstance(tile, list) or len(tile) != 2 or any(type(n) is not int for n in tile)):
+def _stacks(view, key):
+    items = view.get("items")
+    if isinstance(items, list) and all(isinstance(item, dict) and item.get("id") for item in items):
+        return [item for item in items if item["id"] == "(O)" + key]
+
+
+def _can_buy(view, key, cost):
+    shop = (view.get("options") or {}).get("shop") or {}
+    farm = view.get("farm") or {}
+    return (900 <= view["time"] < 1400 and type(farm.get("day")) is int and farm["day"]%7 != 3
+            and type(shop.get("separate")) is bool
+            and all(type(shop.get(k)) is int and shop[k] >= cost for k in ("money","limit"))
+            and type(view.get("space")) is int and view["space"] > 0 and _stacks(view, key) == [])
+
+
+def purchase(seat, task, *, team, plan, authorize, recheck, stop, report):
+    """只提交一次购买。交易不明时中止本轮，游戏端负责核对并关闭本次打开的菜单。"""
+    key, price, n, remaining = (task.get(k) for k in ("id","price","qty","remaining"))
+    if (seat not in crew.SEATS or seat not in team or task.get("action") != "buy" or task.get("owner") != seat
+            or not isinstance(key, str) or key not in PRODUCTS or type(price) is not int or not 1 <= price <= 9999
+            or type(n) is not int or not 1 <= n <= (1 if key in _GIANTS else 8)
+            or type(plan.get("day")) is not int or plan["day"] < 0
+            or type(plan.get("days")) is not int or not 1 <= plan["days"] <= 28
+            or type(remaining) is not int or type(plan.get("gold")) is not int
+            or not n*price <= remaining <= plan["gold"] <= 9999):
         return "blocked"
-    x, y = tile
-    left, top, right, bottom = crew.PLOTS[seat]
-    if not left <= x <= right or not top <= y <= bottom:
+    cost = n*price
+    frame = None
+
+    def read():
+        nonlocal frame
+        frame = None
+        frame = authorize()
+        return frame
+
+    client = Gateway(read)
+
+    def stopped():
+        if not frame or stop.is_set() or crew.STOP.exists() or frame.get("paused") is not False:
+            return True
+        manual = (frame.get("routine") or {}).get("manual") or {}
+        return any(manual.get(s,0) != value for s,value in team.items())
+
+    def ready(after=None):
+        # 只等结单后的新采样与下次授权。过门和本次交易的临时菜单由游戏端自行处理。
+        for _ in range(20):
+            row = client.view(seat)
+            night = row.get("hostNight") or {}
+            if (stopped() or row["seatConflict"] or row.get("menu") or row.get("dialogue")
+                    or row.get("sleep") != "awake" or row.get("active") or row.get("hostMenu") == "ReadyCheckDialog"
+                    or night.get("day") != row["day"] or night.get("due") is not False
+                    or night.get("changingDay") is not False or night.get("readyCheck") is not False
+                    or type(row.get("time")) is not int or row["time"] >= 2200
+                    or after and any(row[k] != after[k] for k in ("save","session","day","farmer","screen","routine"))):
+                raise RuntimeError("席位、日期或授权已变化，已停止买种。")
+            if row.get("phase") == "ready" and (not after or row["sample"] > after["sample"]):
+                return row
+            if row.get("phase") not in ("ready","unavailable") or stop.wait(.1):
+                break
+        raise RuntimeError("未读到操作后的本席状态，已停止买种。")
+
+    def step(row, op, tile, *, destination=None, data=None):
+        if stopped():
+            raise RuntimeError("买种授权已撤销。")
+        # 使用刚核实的那一帧投递，后续只按原请求查询和撤销。
+        job = Gateway(read=lambda:frame).submit(seat,op,tile,expected=row,destination=destination,data=data,
+                                               team=team,plan=plan if op=="buy" else None)
+        result = client.wait(job,timeout=155 if destination else 65,stop=stopped)
+        facts = result.get("evidence") or {}
+        if result["status"] != "completed" and (result["status"] not in ("blocked","rejected")
+                or op == "buy" and result["status"] != "rejected" and facts.get("attempted") is not False):
+            raise RuntimeError("买种行程未核实，已停整轮。请核对背包和余额，勿重复购买。")
+        current = ready(row)
+        if current["sample"] < facts.get("afterSample",0):
+            raise RuntimeError("本席仍是交易前的状态，已停止买种。")
+        return current, facts if result["status"] == "completed" else None
+
+    row = ready()
+    origin = row.get("tile")
+    farm = row.get("farm") or {}
+    if (row["map"] != "Farm" or not _tile(origin) or not _can_buy(row,key,cost)
+            or not plan["day"] <= row["day"] < plan["day"] + plan["days"]
+            or not any(seed["id"] == key and seed["price"] == price
+                       for category in ("basic","community") for seed,_ in _varieties(farm, category))):
         return "blocked"
-    text, ok = crew.call(seat, "use_tool", catalog=catalog, tool="Hoe", tiles=[tile], max_hits=1,
-                         reason="Till one empty tile in my own field")
-    if ok and text.partition("\n")[0].strip() == f"({x},{y}) tilled":
-        return "done"
-    if ok and interrupted_on_farm("use_tool", text):
-        return "sighting"
-    if text.startswith("[partial · no_path]") and "skipped: No reachable tile" in text:
-        return "no_path"
-    return "unknown"
+    pair = _counter(row["options"]["shop"])
+    if not pair:
+        return "blocked"
+    counter, stand = pair["tile"], pair["stand"]
+    report(f"{seat.upper()} 去皮埃尔核对 {task.get('name') or key} 报价，计划买 {n} 粒。")
+    row, reached = step(row,"travel",stand,destination="SeedShop")
+    if not reached and row["map"] == "Farm":
+        return "blocked"
+    if not reached or row["map"] != "SeedShop" or row["tile"] != stand:
+        raise RuntimeError("未确认到达皮埃尔柜台，已停止买种。")
 
-
-def purchase(seat, task, catalog, check, report):
-    """只处理本次主动打开的商店。每一步先核对席位和菜单，交易回执不明时不重发。"""
-
-    def call(op, **args):
-        return crew.call(seat, op, catalog=catalog, **args)
-
-    def act(op, menu, thought, **args):
-        check(menu)
-        if not call("think", text=thought)[1]:
-            raise RuntimeError("助手未能确认下一步，已停止购买。")
-        check(menu)
-        return call(op, **args)
-
-    report(f"{seat.upper()} 去皮埃尔核对 {task['name']} 报价，计划买 {task['qty']} 粒。")
-    text, ok = call("travel_to", location="SeedShop", reason="Visit Pierre to buy seeds for my field")
-    # 只在离开农场前允许复核并重走。交易之后永远不重发购买请求。
-    if ok and interrupted_on_farm("travel_to", text):
-        return "sighting"
-    if not ok or not text.startswith("Arrived in SeedShop "):
-        raise RuntimeError("未确认到达皮埃尔商店，请核对位置。")
-    check(None)
-    text, ok = call("look", radius=15, kinds=["npcs", "doors", "other"])
     bought = False
-    if ok and any(
-        re.fullmatch(r"A Buy General x2: (?:\(5,18\) \(4,18\)|\(4,18\) \(5,18\))", s.strip())
-        for s in text.splitlines()
-    ):
-        text, ok = act(
-            "interact",
-            None,
-            "I found the shop counter. I will check the seed prices.",
-            x=4,
-            y=18,
-            reason="Check the seeds at the counter",
-        )
-        if not ok or not text.startswith("Interacted with (4,18)."):
-            raise RuntimeError("未确认打开商店，已停止，请核对游戏。")
-        check("ShopMenu")
-        text, ok = call("shop_list")
-        if ok and matches(task, text):
-            n, price = task["qty"], task["price"]
-            cost = n * price
-            if not call("think", text="These seeds match my planting plan. I will keep to the agreed budget.")[1]:
-                raise RuntimeError("未能确认购买，已停止。")
-            before = check("ShopMenu", buying=True)
-            if before is not None:
-                text, ok = call("buy", item=task["name"], quantity=n, reason="Grow seasonal crops in my plot")
-                receipt = f"Bought {n}x {task['name']} for {cost}g. Money left {before - cost}g."
-                if not ok or text.split("\n", 1)[0] != receipt:
-                    raise RuntimeError("购买回执不明，已停止，请核对背包和余额。")
-                check("ShopMenu", balance=before - cost)
-                report(f"{seat.upper()} 已买 {n} 粒，花费 {cost} 金，余额 {before - cost} 金。")
+    quote = None
+    if _can_buy(row,key,cost) and pair in (row["options"]["shop"].get("counters") or ()):
+        row, quote = step(row,"seed_quote",counter)
+    shop = (row.get("options") or {}).get("shop") or {}
+    if row["map"] != "SeedShop" or row["tile"] != stand:
+        raise RuntimeError("询价后已离开柜台，停止交易。")
+    if (quote and _can_buy(row,key,cost) and pair in (shop.get("counters") or ())
+            and all(quote[k] == shop[k] for k in ("money","separate","limit"))):
+        offer = next((o for o in quote["offers"] if o["id"] == key),None)
+        if offer and offer["price"] == price and offer["stock"] >= n and recheck(frame) is True:
+            data = dict(id=key,quantity=n,price=price,stock=offer["stock"],money=quote["money"],
+                        remaining=remaining,separate=quote["separate"])
+            row, paid = step(row,"buy",counter,data=data)
+            shop = (row.get("options") or {}).get("shop") or {}
+            stacks = _stacks(row, key)
+            if (row["map"] != "SeedShop" or row["tile"] != stand or shop.get("separate") is not data["separate"]
+                    or type(shop.get("money")) is not int or shop["money"] != data["money"] - (cost if paid else 0)
+                    or stacks is None or len(stacks) != int(bool(paid))
+                    or paid and (not all(type(stacks[0].get(k)) is int for k in ("slot", "count", "quality"))
+                                 or stacks[0].get("safe") is not True or stacks[0]["quality"] != 0
+                                 or stacks[0].get("count") != n or stacks[0].get("slot") != paid["slot"]
+                                 or stacks[0].get("stamp") != paid["stamp"])):
+                raise RuntimeError("实际种子堆或余额与购买回执不符，已停止本轮，勿重复购买。")
+            if paid:
                 bought = True
-        check("ShopMenu")
-        text, ok = call("close_menu")
-        if not ok or not text.startswith("Menu closed."):
-            raise RuntimeError("未确认退出商店，请核对本席菜单。")
+                report(f"{seat.upper()} 已买 {n} 粒，花费 {cost} 金，余额 {paid['moneyAfter']} 金。")
     if not bought:
-        report(seat.upper() + " 商品、报价或农田条件不符，未下单。")
-    text, ok = act(
-        "travel_to",
-        None,
-        "I have finished at the shop. I will return to the farm.",
-        location="Farm",
-        reason="Return to the farm to tend my plot",
-    )
-    if not ok or not (text.startswith("Arrived in Farm ") or interrupted_on_farm("travel_to", text)):
-        raise RuntimeError("未确认从商店返回农场，请核对本席位置。")
-    check(None, returned=True)
+        report(seat.upper() + " 商品、报价或农田条件不符，未成交。")
+    row, returned = step(row,"travel",origin,destination="Farm")
+    if not returned or row["map"] != "Farm" or row["tile"] != origin:
+        raise RuntimeError("未确认从商店返回农场，已停止本轮。请核对背包和余额。")
     return "done" if bought else "blocked"

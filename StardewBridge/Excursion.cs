@@ -10,7 +10,7 @@ using StardewValley.Tools;
 
 namespace StardewBridge;
 
-// 每个分屏只接管巴士问答和跨门的最后一步。长距离行走由 StardewMCP 在本席寻路。
+// 每个分屏只接管巴士问答和跨门的最后一步。到站由目的地图和实际位置核对。
 internal sealed class Excursion
 {
     private string op;
@@ -19,11 +19,19 @@ internal sealed class Excursion
     private GameLocation origin;
     private Point start;
     public bool Busy => op != null;
+    public (string phase,string reason,int quantity) Result { get; private set; }
     public void Stop()
     {
+        if (Busy) Result=("cancelled","stopped",0);
         op=null;
         question=null;
         origin=null;
+    }
+
+    private void End(string phase,string reason)
+    {
+        Stop();
+        Result=(phase,reason,0);
     }
 
     private static bool Driver(BusStop stop)
@@ -138,6 +146,7 @@ internal sealed class Excursion
 
     public string Run(string code,JsonElement args)
     {
+        Result=("rejected","offer_changed",0);
         var me=Game1.player;
         if (!Ready(me) || !Booths.CanMoveInput() || Busy || !args.TryGetProperty("stamp",out var stamp))
             return "操作已变化，请核对游戏";
@@ -151,7 +160,9 @@ internal sealed class Excursion
                 int n=Pick(me);
                 if(n<0) return "请核对工具栏";
                 me.CurrentToolIndex=n;
-                return me.CurrentTool is Pickaxe ? "已开始使用工具栏上的镐" : "未能选中镐";
+                if (me.CurrentTool is not Pickaxe) return "未能选中镐";
+                Result=("completed","pick_selected",0);
+                return "已开始使用工具栏上的镐";
             }
             start=me.TilePoint;
             origin=Game1.currentLocation;
@@ -161,13 +172,14 @@ internal sealed class Excursion
                 if(!origin.checkAction(new xTile.Dimensions.Location(17,11),Game1.viewport,me) ||
                     Game1.activeClickableMenu is not DialogueBox box || origin.lastQuestionKey!="Bus")
                 {
-                    Stop();
+                    End("rejected","ticket_unavailable");
                     return "未打开巴士售票机，请检查站台";
                 }
                 question=box;
             }
             op=code;
             frames=0;
+            Result=("started",question==null ? "approaching" : "ticket_open",0);
             return "已开始"+action.GetProperty("label").GetString();
         }
         return "出行条件已变化，请重新确认";
@@ -181,21 +193,25 @@ internal sealed class Excursion
     public void Tick()
     {
         var me=Game1.player;
-        if (++frames>300 || Game1.currentLocation!=origin || Game1.eventUp || Game1.currentMinigame!=null ||
-            Game1.IsFading() || Game1.locationRequest!=null || !Booths.CanMoveInput())
-        { Stop(); return; }
+        if (++frames>300) { End("blocked","timeout"); return; }
+        if (Game1.IsFading() || Game1.locationRequest!=null || Game1.currentLocation!=origin)
+        { End("submitted","transition"); return; }
+        if (Game1.eventUp || Game1.currentMinigame!=null || !Booths.CanMoveInput())
+        { End("interrupted","control_changed"); return; }
         if(ExpectedMenu())
         {
             question ??= (DialogueBox)Game1.activeClickableMenu;
             bool pay=op=="trip.bus";
-            if (pay && (me.TilePoint!=start || !CanPay(me,(BusStop)origin,quoted))) { Stop();return; }
+            if (pay && (me.TilePoint!=start || !CanPay(me,(BusStop)origin,quoted))) { End("blocked","fare_changed");return; }
             if (!Festivals.Question(question,pay?"Bus":"DesertBus","Yes",pay?"No":"Not")) return;
             var box=question;
-            Stop();
+            End("unknown","unverified");
             Festivals.Click(box,0);
+            Result=("submitted","answer_sent",0);
             return;
         }
         if(op=="trip.bus" || question!=null || !Ready(me) || frames>65 || me.TilePoint.X!=start.X ||
-            Math.Abs(start.Y-me.TilePoint.Y)>1 || !Booths.HoldMove(op=="trip.out"?2:0)) Stop();
+            Math.Abs(start.Y-me.TilePoint.Y)>1 || !Booths.HoldMove(op=="trip.out"?2:0))
+            End("interrupted","step_failed");
     }
 }

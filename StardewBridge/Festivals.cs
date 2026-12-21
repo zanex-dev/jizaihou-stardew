@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
+using Microsoft.Xna.Framework;
 using Microsoft.Xna.Framework.Input;
 using StardewModdingAPI;
 using StardewValley;
@@ -15,7 +16,7 @@ namespace StardewBridge;
 internal sealed partial class Festivals
 {
     private sealed record Choice(string Op, string Label, string Key, Func<string> Apply,
-        string CoverSeat = null, bool NoSupplies = false, object Food = null, object Stairs = null);
+        string CoverSeat = null, bool NoSupplies = false, object Food = null, object Stairs = null, int Max = 0);
     private Event current;
     private int? score;
     private string lastStatus;
@@ -24,26 +25,38 @@ internal sealed partial class Festivals
     private FishingRod rod;
     private BobberBar bar;
     private bool hooked;
-    public bool Busy => rod != null || route != null || digging;
+    private GameLocation hunt;
+    private Farmer hunter;
+    private Point egg;
+    private int collected, limit, initialScore;
+    public bool Busy => rod != null || route != null || digging || hunt != null;
+    public (string phase,string reason,int quantity) Result { get; private set; }
 
     public object Read() => Inspect(new());
 
     public string Run(string op, JsonElement args)
     {
+        Result=("blocked","changed",0);
         if (!Busy && args.ValueKind == JsonValueKind.Object && args.TryGetProperty("key", out var key)
             && key.ValueKind == JsonValueKind.String)
         {
             var choices = new List<Choice>();
             Inspect(choices);
             foreach (var c in choices)
-                if (c.Op == op && c.Key == key.GetString()) return c.Apply();
+                if (c.Op == op && c.Key == key.GetString()) {
+                    var text=c.Apply();
+                    if (op=="festival.mayor") Result=("submitted","talked_to_mayor",0);
+                    if (op.StartsWith("festival.enter"))
+                        Result=EnteringSkullCave ? ("started","entering",0) : ("blocked","entry_rejected",0);
+                    return text;
+                }
         }
         return "玩家、节庆、物品或阶段已变化，请刷新";
     }
 
     private static object Buttons(List<Choice> choices) => choices.ConvertAll(c =>
         new { op = c.Op, label = c.Label, args = new { key = c.Key, coverSeat = c.CoverSeat,
-            noSupplies = c.NoSupplies, food=c.Food, stairs=c.Stairs }, confirm = true });
+            noSupplies = c.NoSupplies, food=c.Food, stairs=c.Stairs, max=c.Max }, confirm = true });
 
     private object Inspect(List<Choice> choices)
     {
@@ -67,13 +80,14 @@ internal sealed partial class Festivals
         if (e == null)
         {
             if (InTransit)
-                return new { phase="DesertFestival", status=TripStatus(), actions=Buttons(choices) };
+                return new { phase="DesertFestival", status=TripStatus(), returned=false,
+                    run=TripView(floor-120), health=me.health, actions=Buttons(choices) };
             if (Game1.currentLocation?.NameOrUniqueName == "SkullCave" && !Game1.eventUp &&
                 CavernOpen(me)) return Entrance(me,choices);
             if (exitReport != null)
             {
-                if (Game1.currentLocation?.NameOrUniqueName == "SkullCave")
-                    return new { phase="SkullCave", status="已回到骷髅洞穴入口 · " + exitReport, actions=Buttons(choices) };
+                if (Game1.currentLocation?.NameOrUniqueName == "SkullCave" && !Game1.eventUp)
+                    return Entrance(me,choices,open:false);
                 if (Game1.currentLocation != null && Game1.currentLocation != mine) exitReport = null;
             }
             if (OpenDay() is string day) return DayVisit(day, me, choices);
@@ -103,15 +117,36 @@ internal sealed partial class Festivals
         if (e.playerControlSequenceID == "eggHunt")
         {
             int remainingMs = Math.Max(0, e.festivalTimer);
+            if (!Busy && free && remainingMs>0 && Free(me) && me.currentLocation==Game1.currentLocation &&
+                Game1.currentLocation!=null && e.festivalProps?.Count>0)
+                for (int i=1;i<=12;i++)
+                {
+                    int max=i;
+                    choices.Add(new("festival.eggs",$"本席最多找 {max} 枚蛋",
+                        key+$"hunt:{me.festivalScore}:{max}",()=>{
+                            hunt=Game1.currentLocation;
+                            hunter=me;
+                            collected=0;
+                            initialScore=me.festivalScore;
+                            limit=max;
+                            Result=("started","hunting",0);
+                            return $"正在寻蛋，最多 {max} 枚，F7 停止";
+                        },Max:max));
+                }
             return new { status = $"复活节 · 寻蛋剩 {(remainingMs + 999) / 1000} 秒，本席 {me.festivalScore} 枚",
                 phase = "eggHunt", remainingMs, score = me.festivalScore, actions = Buttons(choices) };
         }
-        return new { status = festival, phase = e.playerControlSequenceID, actions = Buttons(choices) };
+        var advice=e.playerControlSequenceID=="eggFestival" ? AskMayor(me,e,key,choices) : "";
+        return new { status = festival+advice, phase = e.playerControlSequenceID, actions = Buttons(choices) };
     }
 
-    private static void Leave(List<Choice> choices, Farmer me, Event e, string key, string title) =>
+    private void Leave(List<Choice> choices, Farmer me, Event e, string key, string title) =>
         choices.Add(new("festival.leave", $"准备离开{title}（全员准备后离场）", key,
-            () => e.TryStartEndFestivalDialogue(me) ? "已请求离场，请核对游戏与队友状态" : "未进入离场流程"));
+            () => {
+                bool requested=e.TryStartEndFestivalDialogue(me);
+                Result=requested ? ("submitted","leave_requested",0) : ("blocked","leave_rejected",0);
+                return requested ? "已请求离场，请核对游戏与队友状态" : "未进入离场流程";
+            }));
 
     private static object Dance(Farmer me, Event e, string key, bool free, List<Choice> choices)
     {
@@ -450,9 +485,51 @@ internal sealed partial class Festivals
             }));
     }
 
+    private void EndHunt(string phase,string reason)
+    {
+        hunt=null;
+        hunter=null;
+        route=null;
+        Result=(phase,reason,collected);
+    }
+
+    private bool HasEgg(Point p)
+    {
+        if (!hunt.isTileOnMap(p.X,p.Y) || hunt.getObjectAtTile(p.X,p.Y)!=null) return false;
+        foreach (var prop in current.festivalProps)
+            if (prop.isColliding(new Rectangle(p.X*64,p.Y*64,64,64))) return true;
+        return false;
+    }
+
+    private void Hunt(Farmer me)
+    {
+        if (me!=hunter || me.currentLocation!=hunt || Game1.currentLocation!=hunt ||
+            Game1.CurrentEvent!=current || !current.isSpecificFestival("spring13") ||
+            !current.playerControlSequence || current.playerControlSequenceID!="eggHunt" ||
+            current.festivalTimer<=0 || !me.CanMove || me.UsingTool || Game1.currentMinigame!=null ||
+            Game1.activeClickableMenu!=null || Game1.dialogueUp || Game1.IsChatting || Game1.textEntry!=null ||
+            !Booths.CanMoveInput() || me.festivalScore!=initialScore+collected)
+        { EndHunt("blocked","changed"); return; }
+        if (route!=null && !HasEgg(egg)) route=null;
+        if (route==null && !FindRoute(me,p=>{
+            foreach(var step in steps)
+                if (HasEgg(p+step)) { egg=p+step;return true; }
+            return false;
+        },48)) { EndHunt("blocked","no_route");return; }
+        if (MoveAlongRoute(me)!=null) { EndHunt("blocked","movement");return; }
+        if (route.Count>0 || me.isMoving()) return;
+        route=null;
+        if (StepsBetween(me.TilePoint,egg)!=1 || !HasEgg(egg)) return;
+        int before=me.festivalScore;
+        current.checkAction(new xTile.Dimensions.Location(egg.X,egg.Y),Game1.viewport,me);
+        if (me.festivalScore!=before+1 || HasEgg(egg)) { EndHunt("unknown","unverified_egg");return; }
+        if (++collected==limit) EndHunt("completed","egg_limit");
+    }
+
     public void Tick()
     {
         var me = Game1.player;
+        if (hunt!=null) { Hunt(me); return; }
         if (digging) { MineTick(me); return; }
         if (route != null) { Walk(me); return; }
         if (!Busy || Game1.CurrentEvent != current || Game1.currentLocation != water || Game1.currentMinigame != null ||
@@ -485,6 +562,7 @@ internal sealed partial class Festivals
 
     public void Stop()
     {
+        if (hunt!=null) EndHunt("cancelled","stopped");
         digging = false;
         trip = null;
         miningPick = null;

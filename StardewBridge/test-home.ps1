@@ -168,6 +168,7 @@ namespace StardewBridge
         }
         static bool Empty(object o)=>Data(o).GetProperty("actions").GetArrayLength()==0;
         static string Status()=>Data(Delivery.Read()).GetProperty("status").GetString();
+        static string Phase()=>Data(Delivery.Read()).GetProperty("phase").GetString();
         public static void Run()
         {
             var me=Game1.player;
@@ -238,6 +239,10 @@ namespace StardewBridge
             food.questItem.Value=true;
             Require(Empty(Delivery.Read()),"quest item");
             food.questItem.Value=false;
+            StardewModdingAPI.Context.IsWorldReady=false;
+            Require(Phase()=="unavailable","not in game");
+            StardewModdingAPI.Context.IsWorldReady=true;
+            Require(Phase()=="idle","available");
             var offer=Action(Delivery.Read(),"delivery.offer");
             food.Stack=4;
             Delivery.Run("delivery.offer",offer);
@@ -245,19 +250,23 @@ namespace StardewBridge
             food.Stack=3;
             Delivery.Run("delivery.offer",offer);
             Require(me.team.Out!=null && food.Stack==3 && other.Items.Count==0 && Empty(Delivery.Read()),"proposal only");
+            Require(Phase()=="waiting","awaiting answer");
             me.team.Out.response.Value=ProposalResponse.Rejected;
             me.team.Out=null; Game1.activeClickableMenu=null;
             Delivery.Tick();
             Require(Status().Contains("拒收") && food.Stack==3 && other.Items.Count==0,"declined");
+            Require(Phase()=="declined","declined phase");
             Require(me.CurrentToolIndex==0,"restore previous slot");
             Delivery.Run("delivery.offer",offer);
             me.team.Out.response.Value=ProposalResponse.Accepted;
             me.team.Out=null; Game1.activeClickableMenu=null;
             Delivery.Tick();
             Require(!Status().Contains("已收下"),"no premature success");
+            Require(Phase()=="waiting","wait for inventory");
             food.Stack--; other.Items.Add(food.getOne());
             Delivery.Tick();
             Require(Status().Contains("已收下") && food.Stack==2 && other.Items.Count==1,"both inventories");
+            Require(Phase()=="accepted","accepted phase");
             Delivery.Run("delivery.offer",Action(Delivery.Read(),"delivery.offer"));
             me.team.Out.response.Value=ProposalResponse.Accepted;
             me.team.Out=null; Game1.activeClickableMenu=null;
@@ -265,8 +274,10 @@ namespace StardewBridge
             Game1.currentGameTime.TotalGameTime=TimeSpan.FromSeconds(4);
             Delivery.Tick();
             Require(Status().Contains("尚未核实"),"missing inventory delta");
+            Require(Phase()=="unknown","unverified phase");
             Delivery.Reset();
             Require(!Status().Contains("尚未核实"),"reset");
+            Require(Phase()=="idle","reset phase");
         }
     }
 }

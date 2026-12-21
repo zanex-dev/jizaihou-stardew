@@ -2,16 +2,20 @@ param([string]$Game = "${env:ProgramFiles(x86)}\Steam\steamapps\common\Stardew V
 $ErrorActionPreference = 'Stop'
 $source = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'Workshop.cs'))
 $refs = foreach ($name in 'System.Private.CoreLib','netstandard','mscorlib','System.Runtime',
-    'System.Collections','System.Xml.ReaderWriter','System.Private.Xml','System.Text.Json','System.Memory',
+    'System.Collections','System.Xml.ReaderWriter','System.Private.Xml','System.Text.Json','System.Memory','System.Linq',
+    'System.ObjectModel','xTile',
     'MonoGame.Framework','Stardew Valley','StardewValley.GameData','StardewModdingAPI',
     'smapi-internal\SMAPI.Toolkit.CoreInterfaces') {
     [Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile((Join-Path $Game "$name.dll"))
 }
 $tree = [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($source)
+$dependencies = foreach ($file in 'IJobAction.cs','SeatBinding.cs','JobLedger.cs','Depot.cs') {
+    [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText([IO.File]::ReadAllText((Join-Path $PSScriptRoot $file)))
+}
 $opts = [Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new(
     [Microsoft.CodeAnalysis.OutputKind]::DynamicallyLinkedLibrary)
 $build = [Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('WorkshopCheck',
-    [Microsoft.CodeAnalysis.SyntaxTree[]]@($tree), [Microsoft.CodeAnalysis.MetadataReference[]]$refs,$opts)
+    [Microsoft.CodeAnalysis.SyntaxTree[]]($dependencies+@($tree)), [Microsoft.CodeAnalysis.MetadataReference[]]$refs,$opts)
 $result = $build.Emit([IO.Stream]::Null)
 $result.Diagnostics | Where-Object Severity -ne 'Hidden' | ForEach-Object { $_.ToString() }
 if (!$result.Success) { throw 'Workshop compilation failed' }
@@ -21,13 +25,22 @@ Write-Output 'Workshop compiled against installed game and SMAPI.'
 $fixture = @'
 namespace Microsoft.Xna.Framework.Input {
     public enum Keys { LeftShift,RightShift }
-    public class KeyboardState { public bool Shift; public bool IsKeyDown(Keys key)=>Shift; }
+    public class KeyboardState {
+        public bool Shift; public bool IsKeyDown(Keys key)=>Shift;
+        public int GetPressedKeyCount()=>Shift?1:0;
+    }
 }
-namespace StardewModdingAPI { public static class Context { public static bool IsWorldReady=true; } }
+namespace StardewModdingAPI { public static class Context {
+    public static bool IsWorldReady=true,IsMainPlayer,IsSplitScreen=true;
+    public static bool IsPlayerFree=>Game1.activeClickableMenu==null;
+    public static int ScreenId=1;
+} }
 namespace StardewValley {
     public class Field<T> { public T Value; }
     public class Item {
         public string QualifiedItemId,DisplayName;
+        public string Token=Guid.NewGuid().ToString("N"),SetFlagOnPickup;
+        public bool isLostItem,Protected;
         public int Stack=1,Quality,Pot=-1;
         public Item(string id,int n=1){QualifiedItemId=DisplayName=id;Stack=n;}
         public bool canStackWith(Item other)=>other.QualifiedItemId==QualifiedItemId && other.Quality==Quality;
@@ -38,10 +51,20 @@ namespace StardewValley {
     public class Inventory:List<Item> {
         public int CountId(string id){int n=0;foreach(var i in this)if(i?.QualifiedItemId==id)n+=i.Stack; return n;}
     }
+    public class Recipes:Dictionary<string,int> {
+        public IEnumerable<KeyValuePair<string,int>> Pairs=>this;
+    }
+    public class GameLocation { public string NameOrUniqueName="Farm"; }
     public class Farmer {
         public long UniqueMultiplayerID=1;
         public bool IsLocalPlayer=true;
         public Inventory Items=new();
+        public Recipes craftingRecipes=new();
+        public GameLocation currentLocation;
+        public (int X,int Y) TilePoint=(2,5);
+        public bool CanMove=true,UsingTool,isEating;
+        public Item TemporaryItem,CursorSlotItem;
+        public bool isMoving()=>false;
         public int MaxItems=>Items.Count;
         public Field<Clothing> shirtItem=new(){Value=new Clothing()},pantsItem=new();
         public bool IsEquippedItem(Item i)=>i!=null && (i==shirtItem.Value||i==pantsItem.Value);
@@ -54,9 +77,40 @@ namespace StardewValley {
         public static Calendar Date=new();
         public class Calendar { public int TotalDays=1; }
         public static IClickableMenu activeClickableMenu;
+        public static GameLocation currentLocation=new();
+        public static bool paused,HostPaused,dialogueUp,eventUp;
+        public static object currentMinigame,locationRequest;
+        public static KeyboardState oldKBState=>Keyboard;
         public static KeyboardState Keyboard=new();
         public static KeyboardState GetKeyboardState()=>Keyboard;
         public static bool IsFading()=>false;
+    }
+    public static class ItemRegistry {
+        public static string QualifyItemId(string raw)=>raw.StartsWith("(")?raw:"(O)"+raw;
+        public static bool Exists(string id)=>id!=null && id!="(O)unknown";
+    }
+    public class CraftingRecipe {
+        public static Dictionary<string,string> craftingRecipes=new();
+        public static Dictionary<string,int> Materials;
+        public static int NativeCap=99,PerCraft=1;
+        public static string Product="(O)322";
+        public static bool Variable,Substitute;
+        public string name,DisplayName="同名配方";
+        public bool isCookingRecipe;
+        public int numberProducedPerCraft;
+        public List<string> itemToProduce;
+        public Dictionary<string,int> recipeList;
+        public CraftingRecipe(string key,bool cooking=false) {
+            name=key;isCookingRecipe=cooking;numberProducedPerCraft=PerCraft;
+            itemToProduce=new(){Product}; if(Variable)itemToProduce.Add("(O)999");
+            recipeList=new(Materials);
+        }
+        public class Data {public string QualifiedItemId; public bool IsErrorItem;}
+        public Data GetItemData(bool useFirst=false)=>new(){QualifiedItemId=itemToProduce[0]};
+        public static bool ItemMatchesForCrafting(Item item,string raw)=>
+            item?.QualifiedItemId==ItemRegistry.QualifyItemId(raw) || Substitute && item?.QualifiedItemId=="(O)390";
+        public int getCraftableCount(IList<Item> extras)=>NativeCap;
+        public bool doesFarmerHaveIngredientsInInventory(IList<Item> extras=null)=>NativeCap>0;
     }
 }
 namespace StardewValley.Objects {
@@ -79,7 +133,12 @@ namespace StardewValley.Menus {
     }
     public class ClickableTextureComponent:ClickableComponent {public ClickableTextureComponent(int x):base(x){}}
     public class IClickableMenu {
-        public object GetChildMenu()=>null;
+        public object Child;
+        public object GetChildMenu()=>Child;
+        public bool readyToClose()=>Child==null;
+        public int Closed;
+        public Action OnClosed;
+        public void exitThisMenuNoSound(){Closed++;Game1.activeClickableMenu=null;OnClosed?.Invoke();}
         public virtual void receiveLeftClick(int x,int y,bool sound=true){}
         public virtual void releaseLeftClick(int x,int y){}
         public bool isWithinBounds(int x,int y)=>x>=0 && x<3000;
@@ -89,6 +148,69 @@ namespace StardewValley.Menus {
         public Inventory actualInventory=>Game1.player.Items;
         public InventoryMenu(){ for(int i=0;i<12;++i)inventory.Add(new ClickableComponent(1000+i*40)); }
         public int getInventoryPositionOfClick(int x,int y)=>inventory.FindIndex(c=>c.containsPoint(x,y));
+    }
+    public class GameMenu:IClickableMenu {
+        public const int craftingTab=4;
+        public CraftingPage page=new();
+        public int currentTab;
+        public GameMenu(int startingTab,int extra=-1,bool playOpeningSound=true){ currentTab=startingTab; }
+        public IClickableMenu GetCurrentPage()=>currentTab==craftingTab?page:null;
+    }
+    public class CraftingPage:IClickableMenu {
+        public static int Makes,Places;
+        public static bool Auto,SecondPage,WrongSpend,NoOutput,External;
+        public static Action After,AfterPlace;
+        public bool cooking;
+        public Item heldItem;
+        public List<object> _materialContainers=External?new(){new object()}:null;
+        public InventoryMenu inventory=new();
+        public int currentCraftingPage;
+        public ClickableTextureComponent downButton=new(600),upButton=new(500);
+        public List<Dictionary<ClickableTextureComponent,CraftingRecipe>> pagesOfCraftingRecipes=new();
+        public CraftingPage() {
+            if(SecondPage)pagesOfCraftingRecipes.Add(new());
+            var rows=new Dictionary<ClickableTextureComponent,CraftingRecipe>();
+            int x=0;
+            foreach(var key in Game1.player.craftingRecipes.Keys)
+                rows[new ClickableTextureComponent(x+=40)]=new CraftingRecipe(key);
+            pagesOfCraftingRecipes.Add(rows);
+        }
+        public override void receiveLeftClick(int x,int y,bool sound=true) {
+            if(Game1.activeClickableMenu is not GameMenu menu || menu.page!=this || Game1.Keyboard.Shift)
+                throw new Exception("foreign crafting page");
+            if(downButton.containsPoint(x,y)){currentCraftingPage++;return;}
+            if(upButton.containsPoint(x,y)){currentCraftingPage--;return;}
+            var bag=Game1.player.Items;
+            int slot=inventory.getInventoryPositionOfClick(x,y);
+            if(slot>=0){
+                if(heldItem==null || bag[slot]!=null && !bag[slot].canStackWith(heldItem))
+                    throw new Exception("unsafe deposit");
+                if(bag[slot]==null)bag[slot]=heldItem; else bag[slot].Stack+=heldItem.Stack;
+                heldItem=null;Places++;AfterPlace?.Invoke();return;
+            }
+            foreach(var (button,recipe) in pagesOfCraftingRecipes[currentCraftingPage])
+                if(button.containsPoint(x,y)) {
+                    Makes++;
+                    foreach(var (key,n) in recipe.recipeList) {
+                        int need=n+(WrongSpend?1:0);
+                        for(int i=bag.Count-1;i>=0 && need>0;i--) {
+                            if(!CraftingRecipe.ItemMatchesForCrafting(bag[i],key))continue;
+                            int used=Math.Min(need,bag[i].Stack);bag[i].Stack-=used;need-=used;
+                            if(bag[i].Stack==0)bag[i]=null;
+                        }
+                        if(need>0)throw new Exception("insufficient ingredients");
+                    }
+                    if(!NoOutput){
+                        var output=new Item(recipe.itemToProduce[0],recipe.numberProducedPerCraft);
+                        if(Auto)bag[bag.FindIndex(i=>i==null)]=output;
+                        else heldItem=output;
+                    }
+                    Game1.player.craftingRecipes[recipe.name]++;
+                    After?.Invoke();
+                    return;
+                }
+            throw new Exception("incorrect component");
+        }
     }
     public class MenuWithInventory:IClickableMenu {
         public InventoryMenu inventory=new();
@@ -180,6 +302,165 @@ namespace StardewValley.Menus {
     }
 }
 namespace StardewBridge {
+    static class Depot {
+        public static string Stamp(Item item)=>item.Token;
+        public static bool Plain(Item item)=>item!=null && !item.Protected && item.Stack>0 &&
+            item.Quality is 0 or 1 or 2 or 4 && item.QualifiedItemId.StartsWith("(O)");
+    }
+    record JobArgs(string owner,string map,int[] tile);
+    record JobRequest(string op,JobArgs args,string seat="p2",string farmer="-123",int day=1);
+    class JobLedger { public JobRequest Active; public bool Owns(JobRequest cmd)=>Active==cmd; }
+    public static class RecipeChecks {
+        const string Name="Wood Fence";
+        static Farmer actor;
+        static SeatBinding binding;
+        static JobLedger ledger;
+        static Workshop.Craft work;
+        static int checks;
+        static void Test(bool ok,string why){ if(!ok)throw new Exception(why+" / "+work?.Reason);checks++; }
+        static void Set() {
+            Game1.activeClickableMenu=null;Game1.Date.TotalDays=1;Game1.Keyboard.Shift=false;
+            Game1.player=actor=new Farmer{UniqueMultiplayerID=-123,currentLocation=Game1.currentLocation};
+            actor.Items.AddRange(new Item[]{new Item("(O)388",7),new Item("(O)390",4),null,null});
+            actor.craftingRecipes[Name]=0;
+            CraftingRecipe.craftingRecipes=new(){{Name,"v1"},{"Chest","v1"}};
+            CraftingRecipe.Materials=new(){{"388",2}};
+            CraftingRecipe.NativeCap=99;CraftingRecipe.PerCraft=1;CraftingRecipe.Product="(O)322";
+            CraftingRecipe.Variable=CraftingRecipe.Substitute=false;
+            CraftingPage.Auto=CraftingPage.SecondPage=CraftingPage.WrongSpend=CraftingPage.NoOutput=CraftingPage.External=false;
+            CraftingPage.After=CraftingPage.AfterPlace=null;CraftingPage.Makes=CraftingPage.Places=0;
+            var world=new SeatBinding.World("save","session",10);
+            var who=new SeatBinding.Player(-123,"a",true,true,true,1);
+            binding=new(world,"p2",who,1);
+            if(!binding.Check(world,new Dictionary<string,string>{{"p2","a"}},
+                new[]{new SeatBinding.Player(10,"h",true,true,true,0),who},new(1,-123,"a",true,true,false,true)))
+                throw new Exception("binding");
+        }
+        static JsonElement Catalog()=>JsonSerializer.SerializeToElement(Workshop.Recipes());
+        static JsonElement Row()=>Catalog()[0];
+        static CraftOrder Order(int n=1)=>new(Name,Row().GetProperty("key").GetString(),n);
+        static void Start(CraftOrder order) {
+            var job=new JobRequest("craft",new("p2","Farm",new[]{2,5}));
+            ledger=new(){Active=job};work=new(binding,ledger,job,10,10000,order);
+        }
+        static void Tick(long sample) {work.Tick(sample,sample);work.ReleaseFrame();}
+        static void Finish(int begin=11){for(int i=begin;i<25;i++)Tick(i);}
+        static void Block(CraftOrder order,string why) {
+            Start(order);Finish();
+            Test(CraftingPage.Makes==0 && work.Status!="running" && work.Status!="completed",why);
+        }
+        static JsonElement Facts()=>JsonSerializer.SerializeToElement(work.Evidence);
+        static void Invalid(Action change,string why) {
+            Set();var order=Order();change();Block(order,why);
+        }
+        public static int Run(){
+            Set();var view=Catalog();
+            Test(view.GetArrayLength()==1 && view[0].GetProperty("recipe").GetString()==Name &&
+                view[0].GetProperty("available").GetInt32()==3 && view[0].GetProperty("output").GetString()=="(O)322",
+                "learned recipe and exact output ID only");
+            var wood=view[0].GetProperty("ingredients")[0];
+            Test(wood.GetProperty("id").GetString()=="(O)388" && wood.GetProperty("count").GetInt32()==2 &&
+                wood.GetProperty("stock").GetInt32()==7 && wood.GetProperty("quality").GetInt32()==0,
+                "input quantities");
+            Test(Order()==Order() && Game1.activeClickableMenu==null && actor.Items[0].Stack==7 &&
+                CraftingPage.Makes==0,"stable, passive preview");
+            Block(Order() with{recipe="Wood"},"partial recipe key");
+            Set();Block(Order() with{recipe="Chest"},"unlearned recipe");
+            Set();Block(Order() with{key="forged"},"wrong preview token");
+            Set();Block(Order(4),"insufficient ingredients");
+            Set();Block(Order(0),"zero crafts");
+            Set();Block(Order(100),"craft count cap");
+            Invalid(()=>actor.Items[0]=new Item("(O)388",7),"identical replacement");
+            Invalid(()=>actor.Items[0]=new Item("(O)390",7){DisplayName="(O)388"},"same name wrong material");
+            Invalid(()=>actor.Items[1].Stack++,"unrelated inventory change");
+            Invalid(()=>actor.Items[0].Protected=true,"quest material");
+            Invalid(()=>actor.craftingRecipes.Clear(),"recipe no longer learned");
+            Invalid(()=>CraftingRecipe.PerCraft=2,"yield changed");
+            Invalid(()=>CraftingRecipe.Materials["388"]++,"cost changed");
+            Invalid(()=>CraftingRecipe.Product="(O)389","output changed");
+            Invalid(()=>Game1.Keyboard.Shift=true,"held modifier");
+            Invalid(()=>actor.TilePoint=(1,5),"moved");
+            Invalid(()=>Game1.Date.TotalDays++,"new day");
+            Invalid(()=>Game1.uniqueIDForThisGame++,"other save");
+            Invalid(()=>binding.Revoke(),"seat revoked");
+            Invalid(()=>Game1.activeClickableMenu=new GameMenu(4),"foreign game menu");
+            Test(Game1.activeClickableMenu!=null && Game1.activeClickableMenu.Closed==0,"foreign menu not closed");
+            Set();CraftingRecipe.Variable=true;Test(Row().GetProperty("available").GetInt32()==0,"random output");
+            Set();CraftingRecipe.Materials=new(){{"-6",1}};Test(Row().GetProperty("available").GetInt32()==0,"category recipe");
+            Set();CraftingRecipe.Substitute=true;Test(Row().GetProperty("available").GetInt32()==0,"alternate ID rule");
+            Set();actor.Items[2]=new Item("(O)388",5){Quality=1};
+            Test(Row().GetProperty("available").GetInt32()==0,"mixed qualities");
+            Set();CraftingRecipe.NativeCap=1;Test(Row().GetProperty("available").GetInt32()==1,"native availability");
+            Set();actor.Items[2]=new Tool();actor.Items[3]=new Ring();
+            Test(Row().GetProperty("available").GetInt32()==0,"no destination");
+            Set();actor.Items[2]=new Item("(O)322"){Protected=true};
+            Test(Row().GetProperty("available").GetInt32()==0,"avoid implicit merge with protected stack");
+            Set();CraftingRecipe.PerCraft=2;actor.Items[2]=new Item("(O)322",996);actor.Items[3]=new Tool();
+            Test(Row().GetProperty("available").GetInt32()==1,"room for one complete yield");
+            Set();CraftingRecipe.Materials=new(){{"388",1},{"(O)388",1}};
+            Test(Row().GetProperty("available").GetInt32()==0,"duplicate aliases in ingredients");
+            Set();CraftingPage.External=true;Block(Order(),"workbench containers not allowed");
+            Set();Start(Order());Tick(11);var old=Game1.activeClickableMenu;
+            Game1.activeClickableMenu=new GameMenu(4);Finish(12);
+            Test(old!=null && CraftingPage.Makes==0 && Game1.activeClickableMenu.Closed==0,"menu swapped before action");
+            Set();Start(Order());Tick(11);ledger.Active=null;Finish(12);
+            Test(CraftingPage.Makes==0 && work.Status=="cancelled","cancel before first action");
+            Set();CraftingPage.WrongSpend=true;Start(Order(2));Finish();
+            Test(work.Status=="unknown" && CraftingPage.Makes==1,"extra material lost, no second click");
+            Set();CraftingPage.NoOutput=true;Start(Order(2));Finish();
+            Test(work.Status=="unknown" && CraftingPage.Makes==1,"missing product, no replay");
+            Set();CraftingPage.After=()=>actor.Items[1].Stack--;Start(Order(2));Finish();
+            Test(work.Status=="unknown" && CraftingPage.Makes==1,"unrelated material changed");
+            Set();CraftingPage.After=()=>((GameMenu)Game1.activeClickableMenu).page.heldItem.Stack++;Start(Order(2));Finish();
+            Test(work.Status=="unknown" && CraftingPage.Makes==1 && CraftingPage.Places==0 &&
+                Game1.activeClickableMenu!=null,"wrong output quantity stays in hand");
+            Set();CraftingPage.After=()=>Game1.activeClickableMenu=new GameMenu(4);Start(Order(2));Finish();
+            Test(work.Status=="unknown" && CraftingPage.Makes==1 && Game1.activeClickableMenu.Closed==0,"other menu after click");
+            Set();CraftingPage.AfterPlace=()=>actor.Items[2]=new Item("(O)322");Start(Order(2));Finish();
+            Test(work.Status=="unknown" && CraftingPage.Makes==1,"same-ID foreign product after placement");
+            Set();CraftingPage.After=()=>throw new InvalidOperationException();Start(Order(2));Finish();
+            Test(work.Status=="unknown" && CraftingPage.Makes==1,"exception after materials consumed");
+            Set();Start(Order());Tick(11);Game1.activeClickableMenu.OnClosed=()=>actor.Items[2]=null;Finish(12);
+            Test(work.Status=="unknown" && CraftingPage.Makes==1 && Facts().GetProperty("produced").GetInt32()==0,
+                "product vanished at close");
+            Set();Start(Order());Tick(11);var own=Game1.activeClickableMenu;
+            own.OnClosed=()=>throw new InvalidOperationException();Finish(12);
+            Test(work.Status=="unknown" && CraftingPage.Makes==1 && own.Closed==1,"failed close never retried");
+            Set();CraftingRecipe.PerCraft=3;CraftingPage.SecondPage=true;
+            CraftingRecipe.Materials["390"]=1;Start(Order(2));Finish();
+            Test(work.Status=="completed" && work.Outcome=="done" && CraftingPage.Makes==2 &&
+                CraftingPage.Places==2 && actor.Items[0].Stack==3 && actor.Items[1].Stack==2 &&
+                actor.Items.CountId("(O)322")==6 && Game1.activeClickableMenu==null,"craft twice, six produced, reserve three wood");
+            var facts=Facts();
+            Test(facts.GetProperty("quantity").GetInt32()==2 && facts.GetProperty("perCraft").GetInt32()==3 &&
+                facts.GetProperty("completed").GetInt32()==2 && facts.GetProperty("produced").GetInt32()==6 &&
+                facts.GetProperty("spent")[0].GetProperty("count").GetInt32()==4 &&
+                facts.GetProperty("spent")[1].GetProperty("count").GetInt32()==2 &&
+                facts.GetProperty("actorConfirmed").GetBoolean() && facts.GetProperty("menuClosed").GetBoolean() &&
+                facts.GetProperty("afterSample").GetInt64()>facts.GetProperty("beforeSample").GetInt64(),"structured receipt");
+            Tick(30);work.Stop();Test(CraftingPage.Makes==2 && work.Status=="completed","terminal no replay");
+            Set();CraftingPage.Auto=true;Start(Order());Finish();
+            Test(work.Status=="completed" && actor.Items.CountId("(O)322")==1 && CraftingPage.Places==0,"automatic delivery");
+            Set();actor.Items[2]=new Item("(O)388",1);actor.Items[0].Stack=1;Start(Order());Finish();
+            Test(work.Status=="completed" && actor.Items.CountId("(O)388")==0,"consume two same-quality stacks");
+            Set();actor.Items[0].Quality=2;Start(Order());Finish();
+            Test(work.Status=="completed" && Facts().GetProperty("spent")[0].GetProperty("quality").GetInt32()==2,
+                "single quality accounted");
+            Set();Start(Order(3));Tick(11);Tick(12);work.Stop();Finish(13);
+            Test(work.Status=="cancelled" && CraftingPage.Makes==1 && Facts().GetProperty("completed").GetInt32()==1,
+                "stop between crafts preserves first result");
+            Set();Start(Order(3));Tick(11);Tick(12);actor.Items[0]=new Item("(O)388",5);Finish(13);
+            Test(work.Status!="completed" && CraftingPage.Makes==1 && Facts().GetProperty("produced").GetInt32()==1,
+                "stack replaced between crafts");
+            Set();var consumed=Order();Start(consumed);Tick(11);work.Stop();Block(consumed,"consumed key after cancellation");
+            Set();CraftingPage.After=()=>{if(CraftingPage.Makes==2)actor.Items[1].Stack--;};
+            Start(Order(3));Finish();
+            Test(work.Status=="unknown" && CraftingPage.Makes==2 && Facts().GetProperty("completed").GetInt32()==1 &&
+                Facts().GetProperty("spent")[0].GetProperty("count").GetInt32()==2,
+                "ambiguous second craft leaves only verified first craft");
+            return checks;
+        }
+    }
     public static class WorkshopCases {
         public static void Run(){
             void Assert(bool ok,string why){if(!ok)throw new Exception(why);}
@@ -293,6 +574,11 @@ namespace StardewBridge {
     }
 }
 '@
-Add-Type -TypeDefinition ($source.Replace('namespace StardewBridge;', 'namespace StardewBridge {') + "`n}`n" + $fixture)
+$source+=[IO.File]::ReadAllText("$PSScriptRoot/IJobAction.cs").Replace("namespace StardewBridge;","")
+$binding=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'SeatBinding.cs'))
+$binding=$binding.Substring($binding.IndexOf('namespace StardewBridge;'))
+Add-Type -TypeDefinition ($source.Replace('namespace StardewBridge;', 'namespace StardewBridge {') + "`n}`n" +
+    $binding.Replace('namespace StardewBridge;', 'namespace StardewBridge {') + "`n}`n" + $fixture)
 [StardewBridge.WorkshopCases]::Run()
 Write-Output 'Workshop simulated slots, receipts, material guards, dye and forge passed.'
+Write-Output "$([StardewBridge.RecipeChecks]::Run()) recipe checks passed."

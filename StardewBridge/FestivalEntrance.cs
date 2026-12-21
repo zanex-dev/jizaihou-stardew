@@ -27,13 +27,16 @@ internal sealed partial class Festivals
         return true;
     }
 
-    private object Entrance(Farmer me, List<Choice> choices)
+    private object Entrance(Farmer me, List<Choice> choices, bool open=true)
     {
         var room = Game1.currentLocation;
         var p = me.TilePoint;
-        string status = exitReport == null ? (Utility.IsPassiveFestivalOpen("DesertFestival") ? "沙漠节 · 骷髅洞穴入口" : "骷髅洞穴入口") : "已回到骷髅洞穴入口 · " + exitReport;
+        bool returned=exitReport!=null && exitRun!=null && me.UniqueMultiplayerID==exitFarmer &&
+            me.currentLocation==room && !Busy && !Game1.IsFading() && Game1.locationRequest==null;
+        string status = !returned ? (Utility.IsPassiveFestivalOpen("DesertFestival") ? "沙漠节 · 骷髅洞穴入口" : "骷髅洞穴入口") : "已回到骷髅洞穴入口 · " + exitReport;
         status += $"\n本席生命 {me.health}/{me.maxHealth}，体力 {(int)me.Stamina}。在骷髅门旁可确认入洞和后续行动。";
-        if (me.health <= me.maxHealth/2) status += "\n生命不超过一半，请先恢复再入洞";
+        if (!open) status += "\n当前不能入洞";
+        else if (me.health <= me.maxHealth/2) status += "\n生命不超过一半，请先恢复再入洞";
         else if (Game1.timeOfDay >= 2430) status += "\n已到返程时间，不再入洞";
         else if (!Busy && Free(me) && !me.isEating && !me.canOnlyWalk && !me.IsSitting() && !me.isRidingHorse() &&
             me.TemporaryItem == null && room.afterQuestion == null && Game1.locationRequest == null)
@@ -49,7 +52,7 @@ internal sealed partial class Festivals
                 break;
             }
         }
-        return new { phase="SkullCave", status, health=me.health, maxHealth=me.maxHealth,
+        return new { phase="SkullCave", status, returned, exit=returned?exitRun:null, health=me.health, maxHealth=me.maxHealth,
             stamina=(int)me.Stamina, actions=Buttons(choices) };
     }
 

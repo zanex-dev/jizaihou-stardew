@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using Microsoft.Xna.Framework.Input;
@@ -10,8 +12,360 @@ using StardewValley.Objects;
 
 namespace StardewBridge;
 
+internal sealed record CraftOrder(string recipe,string key,int quantity);
+
 internal static class Workshop
 {
+    private sealed record Stack(string id,int quality,int count,string stamp,bool plain);
+    private sealed record Ingredient(string id,int quality,int count,int stock);
+    private sealed record Plan(string recipe,string label,string output,int perCraft,int available,
+        Ingredient[] ingredients,string key,string reason);
+    private sealed record Catalog(ulong Save,int Day,int Screen,int Capacity,Stack[] Bag,
+        (string Name,string Data)[] Learned,Plan[] Rows);
+    private static readonly ConditionalWeakTable<Farmer,Catalog> previews=new();
+
+    private static Stack[] Snapshot(Farmer who)
+    {
+        var result=new Stack[who.Items.Count];
+        for(int i=0;i<result.Length;i++)
+            if (who.Items[i] is Item item)
+                result[i]=new(item.QualifiedItemId,item.Quality,item.Stack,Depot.Stamp(item),
+                    Depot.Plain(item) && !item.isLostItem && string.IsNullOrEmpty(item.SetFlagOnPickup) &&
+                    !who.IsEquippedItem(item));
+        return result;
+    }
+
+    private static (string,string)[] Learned(Farmer who)
+    {
+        var keys=new List<(string,string)>();
+        foreach (var name in who.craftingRecipes.Keys)
+            if (CraftingRecipe.craftingRecipes.TryGetValue(name,out string data)) keys.Add((name,data));
+        return keys.ToArray();
+    }
+
+    // 只用已学非烹饪配方和本席背包。原版类别材料、特殊替代规则和多种随机产物不能逐项对账。
+    private static Plan InspectRecipe(Farmer who,CraftingRecipe recipe,Stack[] bag)
+    {
+        string output=null;
+        int yield=recipe.numberProducedPerCraft;
+        var materials=new List<Ingredient>();
+        Plan Row(int count,string reason=null)=>new(recipe.name,recipe.DisplayName,output,yield,count,
+            materials.ToArray(),count>0 ? Guid.NewGuid().ToString("N") : null,reason);
+        if (recipe.isCookingRecipe || recipe.itemToProduce?.Count!=1 || yield is <1 or >999 ||
+            recipe.GetItemData(true) is not {IsErrorItem:false} product || !ItemRegistry.Exists(product.QualifiedItemId))
+            return Row(0,"unknown_output");
+        output=product.QualifiedItemId;
+        if (recipe.recipeList==null || recipe.recipeList.Count==0) return Row(0,"missing_recipe");
+        int available=99;
+        foreach(var (raw,amount) in recipe.recipeList)
+        {
+            if (string.IsNullOrEmpty(raw) || raw.StartsWith("-",StringComparison.Ordinal) || amount is <1 or >999)
+                return Row(0,"ambiguous_ingredient");
+            var id=ItemRegistry.QualifyItemId(raw);
+            if (id==null || !ItemRegistry.Exists(id) || id==output || materials.Exists(m=>m.id==id))
+                return Row(0,"ambiguous_ingredient");
+            int stock=0,quality=0;
+            for(int i=0;i<bag.Length;i++)
+            {
+                var stack=bag[i];
+                if (stack==null) continue;
+                bool matches=CraftingRecipe.ItemMatchesForCrafting(who.Items[i],raw);
+                if (!matches && stack.id!=id) continue;
+                if (!matches || stack.id!=id || !stack.plain || i>=who.MaxItems ||
+                    stock>0 && stack.quality!=quality || stack.count>999) return Row(0,"unsafe_ingredient");
+                quality=stack.quality;
+                stock+=stack.count;
+            }
+            materials.Add(new(id,quality,amount,stock));
+            available=Math.Min(available,stock/amount);
+        }
+        available=Math.Min(available,recipe.getCraftableCount((IList<Item>)null));
+        if (available<1 || !recipe.doesFarmerHaveIngredientsInInventory()) return Row(0,"missing_ingredients");
+        int room=0;
+        bool stackable=output.StartsWith("(O)",StringComparison.Ordinal);
+        for(int i=0;i<Math.Min(bag.Length,who.MaxItems);i++)
+        {
+            if (bag[i]==null) room+=stackable ? 999/yield : 1;
+            else if (bag[i].id==output && bag[i].quality==0 && stackable)
+            {
+                if (!bag[i].plain) return Row(0,"unsafe_output");
+                room+=Math.Max(0,who.Items[i].getRemainingStackSpace()/yield);
+            }
+        }
+        return room>0 ? Row(Math.Min(available,room)) : Row(0,"bag_full");
+    }
+
+    private static bool Unchanged(Catalog old,Farmer who,Stack[] bag,(string,string)[] learned) =>
+        old.Save==Game1.uniqueIDForThisGame && old.Day==Game1.Date.TotalDays && old.Screen==Context.ScreenId &&
+        old.Capacity==who.MaxItems && old.Bag.SequenceEqual(bag) && old.Learned.SequenceEqual(learned);
+
+    // 不开菜单、不生成样品。向控制器给出的 key 仅对应这一席这一版整包和配方。
+    public static object Recipes()
+    {
+        if (!Context.IsWorldReady || !Game1.player.IsLocalPlayer || Context.IsMainPlayer) return null;
+        var who=Game1.player;
+        var bag=Snapshot(who);
+        var learned=Learned(who);
+        if (previews.TryGetValue(who,out var old) && Unchanged(old,who,bag,learned)) return old.Rows;
+        var rows=new List<Plan>();
+        foreach(var (name,_) in learned)
+        {
+            var recipe=new CraftingRecipe(name,false);
+            if (recipe.name==name) rows.Add(InspectRecipe(who,recipe,bag));
+        }
+        var book=new Catalog(Game1.uniqueIDForThisGame,Game1.Date.TotalDays,Context.ScreenId,who.MaxItems,
+            bag,learned,rows.ToArray());
+        previews.Remove(who);
+        previews.Add(who,book);
+        return book.Rows;
+    }
+
+    internal sealed class Craft : IJobAction
+    {
+        private readonly SeatBinding binding;
+        private readonly JobLedger ledger;
+        private readonly JobRequest job;
+        private readonly CraftOrder order;
+        private readonly Farmer actor;
+        private readonly GameLocation map;
+        private readonly long deadline;
+        private readonly Dictionary<string,object> facts=new();
+        private long sample;
+        private int completed,pageIndex;
+        private bool closeAttempted;
+        private Catalog book;
+        private Plan plan;
+        private Stack[] before;
+        private GameMenu menu;
+        private CraftingPage page;
+        private ClickableTextureComponent button;
+        public string Status { get; private set; }="running";
+        public string Reason { get; private set; }="checking";
+        public string Outcome { get; private set; }="unknown";
+        public object Evidence=>facts;
+
+        public Craft(SeatBinding binding,JobLedger ledger,JobRequest cmd,long beforeSample,long deadlineMs,CraftOrder order)
+        {
+            this.binding=binding;
+            this.ledger=ledger;
+            job=cmd;
+            this.order=order;
+            actor=Game1.player;
+            map=Game1.currentLocation;
+            sample=beforeSample;
+            deadline=deadlineMs;
+        }
+
+        private bool Local()
+        {
+            var tile=job.args.tile;
+            return Context.IsWorldReady && Context.IsSplitScreen && !Context.IsMainPlayer && actor==Game1.player &&
+                actor.IsLocalPlayer && binding.Seat==job.seat && binding.Owns(Context.ScreenId,actor.UniqueMultiplayerID) &&
+                job.farmer==actor.UniqueMultiplayerID.ToString(CultureInfo.InvariantCulture) &&
+                (book==null || book.Save==Game1.uniqueIDForThisGame) && job.day==Game1.Date.TotalDays &&
+                map!=null && map==actor.currentLocation && map==Game1.currentLocation && job.args.map==map.NameOrUniqueName &&
+                actor.TilePoint.X==tile[0] && actor.TilePoint.Y==tile[1] && actor.TemporaryItem==null &&
+                actor.CursorSlotItem==null && !actor.UsingTool && !actor.isEating && Game1.currentMinigame==null &&
+                !Game1.eventUp && !Game1.dialogueUp && !Game1.IsFading() && Game1.locationRequest==null &&
+                !Game1.paused && !Game1.HostPaused && Game1.GetKeyboardState().GetPressedKeyCount()==0 &&
+                Game1.oldKBState.GetPressedKeyCount()==0;
+        }
+
+        private bool Ours()=>menu!=null && Game1.activeClickableMenu==menu && menu.GetChildMenu()==null &&
+            menu.GetCurrentPage()==page && page!=null && page.GetChildMenu()==null && !page.cooking &&
+            page._materialContainers?.Count is null or 0 && page.inventory?.actualInventory==actor.Items;
+
+        private bool Close()
+        {
+            if (closeAttempted || menu==null || !Local() || !Ours() || page.heldItem!=null || !menu.readyToClose())
+                return false;
+            closeAttempted=true;
+            menu.exitThisMenuNoSound();
+            bool closed=Game1.activeClickableMenu==null;
+            facts["menuClosed"]=closed;
+            return closed;
+        }
+
+        private string End(string status,string reason)
+        {
+            if (!closeAttempted) Close();
+            if (status=="completed") Outcome="done";
+            Reason=reason;
+            return Status=status;
+        }
+
+        public void Stop()
+        {
+            if (Status=="running") End("cancelled","stopped");
+        }
+
+        public void ReleaseFrame()
+        {
+            if (Status=="running" && Context.ScreenId==binding.Screen && (!Local() || menu!=null && !Ours()))
+                End("interrupted","control_changed");
+        }
+
+        private string Open()
+        {
+            if (job.op!="craft" || job.args.owner!=job.seat || order==null || order.quantity is <1 or >99 ||
+                string.IsNullOrEmpty(order.key) || !Context.IsPlayerFree || Game1.activeClickableMenu!=null ||
+                !actor.CanMove || actor.isMoving()) return End("blocked","invalid_order");
+            before=Snapshot(actor);
+            if (!previews.TryGetValue(actor,out book) || !Unchanged(book,actor,before,Learned(actor)))
+                return End("blocked","preview_changed");
+            plan=Array.Find(book.Rows,r=>r.recipe==order.recipe && r.key==order.key);
+            if (plan==null || order.quantity>plan.available) return End("blocked","invalid_recipe");
+            previews.Remove(actor);
+            facts["map"]=job.args.map;
+            facts["tile"]=job.args.tile;
+            facts["recipe"]=plan.recipe;
+            facts["output"]=plan.output;
+            facts["perCraft"]=plan.perCraft;
+            facts["quantity"]=order.quantity;
+            facts["beforeSample"]=sample;
+            facts["attempted"]=false;
+            facts["menuClosed"]=false;
+            Record();
+            menu=new GameMenu(GameMenu.craftingTab,playOpeningSound:false);
+            if (Game1.activeClickableMenu!=null || menu.GetCurrentPage() is not CraftingPage current ||
+                current.cooking || current._materialContainers?.Count>0 || current.heldItem!=null ||
+                current.inventory?.actualInventory!=actor.Items) return End("blocked","wrong_page");
+            page=current;
+            for(int i=0;i<page.pagesOfCraftingRecipes.Count;i++)
+            foreach(var (part,recipe) in page.pagesOfCraftingRecipes[i])
+                if (recipe.name==plan.recipe)
+                {
+                    if (button!=null) return End("blocked","ambiguous_recipe");
+                    button=part;
+                    pageIndex=i;
+                }
+            if (button==null) return End("blocked","not_listed");
+            Game1.activeClickableMenu=menu;
+            Reason="opening";
+            return Status;
+        }
+
+        public string Tick(long newSample,long nowMs)
+        {
+            if (Status!="running" || Context.ScreenId!=binding.Screen) return Status;
+            if (!ledger.Owns(job)) return End("cancelled","revoked");
+            if (!Local()) return End("interrupted","control_changed");
+            if (nowMs>=deadline) return End("interrupted","timeout");
+            if (newSample<=sample) return Status;
+            sample=newSample;
+            if (menu==null) return Open();
+            if (!Ours() || page.heldItem!=null) return End("interrupted","menu_changed");
+            if (book.Capacity!=actor.MaxItems || !before.SequenceEqual(Snapshot(actor)) ||
+                !book.Learned.SequenceEqual(Learned(actor))) return End("blocked","inventory_changed");
+            if (page.currentCraftingPage!=pageIndex)
+            {
+                var step=page.currentCraftingPage<pageIndex ? page.downButton : page.upButton;
+                int prior=page.currentCraftingPage;
+                if (!Safe(page,step)) return End("blocked","page_unavailable");
+                Click(page,step);
+                if (page.currentCraftingPage==prior) return End("blocked","page_unavailable");
+                return Status;
+            }
+            if (pageIndex>=page.pagesOfCraftingRecipes.Count ||
+                !page.pagesOfCraftingRecipes[pageIndex].TryGetValue(button,out var recipe) ||
+                recipe.name!=order.recipe || !Safe(page,button)) return End("blocked","recipe_changed");
+            var check=InspectRecipe(actor,recipe,before);
+            if (check.output!=plan.output || check.perCraft!=plan.perCraft ||
+                check.available<order.quantity-completed || !check.ingredients.SequenceEqual(
+                    plan.ingredients.Select(i=>i with {stock=i.stock-completed*i.count})))
+                return End("blocked","recipe_changed");
+            return Make();
+        }
+
+        private void Record()
+        {
+            facts["completed"]=completed;
+            facts["produced"]=completed*plan.perCraft;
+            facts["spent"]=plan.ingredients.Select(i=>new{i.id,i.quality,count=i.count*completed}).ToArray();
+        }
+
+        private bool Verified(Stack[] after)
+        {
+            if (after.Length!=before.Length) return false;
+            var need=plan.ingredients.ToDictionary(i=>i.id,i=>i.count);
+            int gained=0;
+            for(int i=0;i<before.Length;i++)
+            {
+                var old=before[i];
+                var now=after[i];
+                if (old==now) continue;
+                if (old!=null && need.TryGetValue(old.id,out int left))
+                {
+                    if (now!=null && now.id!=plan.output)
+                    {
+                        if (now.count<1 || now.count>=old.count || old with {count=now.count}!=now) return false;
+                        need[old.id]=left-old.count+now.count;
+                        continue;
+                    }
+                    need[old.id]=left-old.count;
+                    old=null;
+                }
+                else if (old!=null && (old.id!=plan.output || !old.plain || now==null ||
+                    now.count<=old.count || old with {count=now.count}!=now)) return false;
+                if (now==null) continue;
+                if (now.id!=plan.output || now.quality!=0 || now.count<1) return false;
+                gained+=now.count-(old?.count??0);
+            }
+            return gained==plan.perCraft && need.Values.All(n=>n==0);
+        }
+
+        private bool Deposit()
+        {
+            if (page.heldItem is not Item item) return true;
+            if (item.QualifiedItemId!=plan.output || item.Quality!=0 || item.Stack!=plan.perCraft) return false;
+            var grid=page.inventory;
+            int dest=-1;
+            for(int i=0;i<Math.Min(actor.Items.Count,actor.MaxItems);i++)
+            {
+                var stack=actor.Items[i];
+                if (stack==null) { if(dest<0)dest=i; continue; }
+                if (before[i]?.plain==true && before[i].stamp==Depot.Stamp(stack) && stack.QualifiedItemId==plan.output &&
+                    stack.canStackWith(item) && stack.getRemainingStackSpace()>=item.Stack) { dest=i; break; }
+            }
+            if (dest<0 || dest>=grid.inventory.Count) return false;
+            var cell=grid.inventory[dest];
+            var p=cell.bounds.Center;
+            if (!Safe(page,cell) || grid.getInventoryPositionOfClick(p.X,p.Y)!=dest) return false;
+            var expected=actor.Items[dest]??item;
+            Click(page,cell);
+            return page.heldItem==null && ReferenceEquals(expected,actor.Items[dest]);
+        }
+
+        private string Make()
+        {
+            facts["attempted"]=true;
+            facts["attemptedCount"]=completed+1;
+            try
+            {
+                // 原版页面处理配方消耗、成品、统计和成就。每帧仅做一次，余下次数逐次复核。
+                Click(page,button);
+                if (!Local() || !ledger.Owns(job) || !Ours() || !Deposit() || !Local() || !Ours() || !ledger.Owns(job))
+                    return End("unknown","unverified_delivery");
+                var after=Snapshot(actor);
+                if (!Verified(after)) return End("unknown","unverified_changes");
+                if (completed+1==order.quantity && (!Close() || !Local() || !after.SequenceEqual(Snapshot(actor))))
+                    return End("unknown","unverified_close");
+                before=after;
+                completed++;
+                Record();
+                facts["afterSample"]=sample;
+                facts["actorConfirmed"]=true;
+                Reason="crafting";
+                return completed==order.quantity ? End("completed","crafted") : Status;
+            }
+            catch (Exception error)
+            {
+                facts["error"]=error.GetType().Name;
+                return End("unknown","craft_error");
+            }
+        }
+    }
+
     private sealed record Choice(string Op, string Label, string Key, Func<string> Apply);
     private sealed class Receipt
     {

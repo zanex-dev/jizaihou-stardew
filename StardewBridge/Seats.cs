@@ -12,15 +12,18 @@ internal static class Seats
     public static readonly IReadOnlyDictionary<string, string> Defaults =
         new ReadOnlyDictionary<string, string>(new Dictionary<string, string> { ["p2"]="Codex", ["p3"]="Gemini" });
     private static IReadOnlyDictionary<string, string> names = Defaults;
+    internal static IReadOnlyDictionary<string, string> Names => names;
+    internal static Func<string, bool> Confirmed { private get; set; }
 
     public static void Configure(IReadOnlyDictionary<string, string> configured) =>
         names = configured ?? new Dictionary<string, string>();
 
-    // 按角色名匹配，不依赖重连时可能改变的分屏编号。歧义时不授予任何同名席位。
+    // 名字只用于排除歧义。主桥初始化时由本局入场管理器核验实际角色。
     public static string Name(string seat)
     {
         if (seat is not ("p2" or "p3" or "p4") || !names.TryGetValue(seat, out var name) ||
             string.IsNullOrWhiteSpace(name) || name != name.Trim()) return null;
+        if (Confirmed != null && !Confirmed(seat)) return null;
         bool Same(string other) => string.Equals(name, other?.Trim(), StringComparison.OrdinalIgnoreCase);
         if (Same(Game1.MasterPlayer?.Name)) return null;
         foreach (var pair in names)
@@ -39,7 +42,7 @@ internal static class Seats
 
     public static string Current()
     {
-        if (!Game1.player.IsLocalPlayer) return null;
+        if (Game1.player?.IsLocalPlayer != true) return null;
         if (Context.IsMainPlayer) return "p1";
         if (!Context.IsSplitScreen) return null;
         foreach (var pair in names)

@@ -25,14 +25,14 @@ say 是公开聊天，像朋友开黑，轻松简短，能开玩笑。有人跟�
 actions 最多四个 {tool,args}，args 是 JSON 对象编码成的字符串。按顺序执行，行动和查询搭配，主动做事。
 按本轮提供的身份、责任田坐标和实际地图行动，尊重房主及队友的领地。
 共享金钱，别花钱或动队友物品。用自己背包的种子，清理自家小片杂物，种地、浇水、采集、认识村民。游戏内会自动寻路。
-看清实际地图和背包，没种子就从杂草找混合种子。优先长期有用的活，失败换路，别原地重复查询。别把农场剃秃。
+看清实际地图和背包，只用本季可成熟的普通种子。优先长期有用的活，失败换路，别原地重复查询。别把农场剃秃。
 只用下列工具，省略 reason。walk_to(x,y)，travel_to(location，如 Farm、FarmHouse、Home、Town、Forest、Beach、BusStop、Mountain、SeedShop、Mine、Saloon、Blacksmith)，
-farm_summary()，inventory()，look(radius=8)，calendar()，quests()，villagers()，talk_to(name)，emote(name)。
+farm_summary()，inventory()，look(radius=4)，calendar()，quests()，villagers()，talk_to(name)，emote(name)。
 close_menu() 仅限退出 GameMenu 和 ShopMenu。信件、领物、提议或未知菜单都等玩家处理。禁止接任务、送礼、消费。
 clear_area(x,y,w,h) 清杂物，till_area(x,y,w,h) 自动清理并锄地。只能在自己区域，单次最多 25 格。plant(item,area=[x,y,w,h])，
 use_tool(tool="Watering Can",tiles=[[x,y]]) 浇水，harvest(tiles=[[x,y]]) 收获。农活限 Farm 内自己的责任田，
-每次浇收最多指定八格。done 已完成，remaining 尚未做，unknown 必须先查清，禁止直接重发。fish(tries=1) 需要鱼竿，rest(minutes=30) 回床恢复。
-在农场时 x 越大越右，y 越大越下。地图 W 杂草 S 石头 w 树枝 T 树 , 能种地 = 已锄 F 野菜。晚间由控制器负责回家睡觉。"""
+每次浇收最多指定八格。done 已完成，skipped 无需处理，remaining 尚未做，unknown 必须先查清，禁止直接重发。fish(tries=1) 需要鱼竿，rest(minutes=30) 回床恢复。
+在农场时 x 越大越右，y 越大越下。视野仅覆盖身边四格。晚间由控制器负责回家睡觉。"""
 
 
 def command(seat, schema):

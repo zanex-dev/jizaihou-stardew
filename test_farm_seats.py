@@ -13,6 +13,7 @@ import farm_help as helpdesk
 import farm_tasks as tasks
 from farm_seats import FIELDS, load_seats
 from stardew_plugin import Stardew
+from test_farm_arrival import HelpGame
 
 
 class SeatsTest(unittest.TestCase):
@@ -22,11 +23,6 @@ class SeatsTest(unittest.TestCase):
         self.enterContext(patch.multiple(crew, SAVE="test", HOST="房主", ROOT=self.root, STOP=self.root/"stop"))
         self.enterContext(patch.dict(crew.SEATS, {"p2":"稻子", "p3":"小麦", "p4":"玉米"}, clear=True))
         self.enterContext(patch.dict(crew.PLOTS, FIELDS, clear=True))
-        self.players = {k: dict(id=k, active=True, state=dict(name=v))
-                        for k,v in {"p1":crew.HOST, **crew.SEATS}.items()}
-        self.state = dict(day=2, time="12:00", ready=True, paused=False, frozen=False, saveFolder=crew.SAVE,
-                          players=list(self.players.values()))
-        self.enterContext(patch.object(crew, "request", return_value=self.state))
         self.ticket = {"id":"test-1", "at":dict(map="Farm", x=2, y=3)}
         self.host = dict(save=crew.SAVE, help=self.ticket)
         self.plugin = Stardew()
@@ -52,20 +48,26 @@ class SeatsTest(unittest.TestCase):
                 configured(bad)
 
     def test_joining_seat_does_not_stop_ready_seats(self):
-        self.players["p2"]["active"] = False
-        self.players["p4"]["state"] = None
-        self.assertEqual(crew.check(wait=False)[2]["name"], "小麦")
-        self.assertEqual(crew.online(self.state), ["p3"])
+        game = HelpGame(self, self.ticket)
+        del game.seats["p2"]
+        new = game.seats.pop("p4")
+        game.seats["p3"]["tile"] = [21,8]
+        new["tile"] = [23,8]
+        self.assertEqual(tasks.Gateway().view("p3")["name"], "小麦")
+        self.assertEqual(list(tasks.gather()), ["p3"])
         with self.assertRaises(RuntimeError):
-            crew.check("p4",wait=False)
-        self.players["p4"]["state"] = {"name":"玉米"}
-        self.assertEqual(crew.online(self.state), ["p3","p4"])
-        self.players["p4"]["state"]["name"] = "别人"
-        with self.assertRaises(SystemExit):
-            crew.check(wait=False)
+            tasks.gather("p4")
+        game.seats["p4"] = new
+        self.assertEqual(list(tasks.gather()), ["p3","p4"])
+        new["name"] = "别人"
+        with self.assertRaises(RuntimeError):
+            tasks.gather()
+        self.assertFalse(game.actions)
 
     def test_only_one_online_no_transfer_or_redirect(self):
-        self.players["p2"]["active"] = self.players["p3"]["active"] = False
+        game = HelpGame(self,self.ticket)
+        self.host.update(game.frame)
+        del game.seats["p2"], game.seats["p3"]
         with patch.object(helpdesk, "ask", return_value=({"choice":"接手","text":"来了"}, "")) as ask:
             self.assertEqual(helpdesk.relay(self.send, self.ticket), ("p4","accepted","来了"))
             self.assertNotIn("转交", ask.call_args.args[2]["properties"]["choice"]["enum"])
@@ -76,9 +78,10 @@ class SeatsTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.send("stardew.send", "p4", self.ticket, "问", "p3")
             with self.assertRaises(ValueError):
-                crew.check("p3", wait=False)
+                tasks.gather("p3")
 
     def test_three_way_help(self):
+        self.host.update(HelpGame(self,self.ticket).frame)
         answers = [({"choice":choice, "text":msg}, "") for choice,msg in
                    (("转交","问小麦"), ("转交","问玉米"), ("接手","我去"))]
         with patch.object(helpdesk, "ask", side_effect=answers) as ask:
@@ -90,6 +93,7 @@ class SeatsTest(unittest.TestCase):
         self.assertFalse(self.plugin.mail)
 
     def test_parallel_orders(self):
+        self.host.update(HelpGame(self,self.ticket).frame)
         orders = [dict(ticket=dict(self.ticket, id=s, to=s, pot=dict(x=i,y=2)))
                   for i,s in enumerate(crew.SEATS)]
         self.host.update(help=None, orders=orders)
@@ -99,7 +103,7 @@ class SeatsTest(unittest.TestCase):
             return "婉拒",seat
         jobs = helpdesk.Dispatcher(self.send, True, {})
         with patch.object(helpdesk, "decide", side_effect=answer), ThreadPoolExecutor(3) as pool:
-            jobs.poll(pool, self.host, self.state, {}, None)
+            jobs.poll(pool, self.host, None)
             for future in jobs.running:
                 future.result()
         for seat in crew.SEATS:
@@ -107,19 +111,46 @@ class SeatsTest(unittest.TestCase):
             self.assertEqual(jobs.status[seat]["result"], seat)
 
     def test_field_relay_does_not_replay_uncertain_tiles(self):
+        game = HelpGame(self, self.ticket)
+        game.native["farmUpdated"] = game.now-20
+        for key, row in game.seats.items():
+            row.update(plot=list(crew.PLOTS[key]), energy=20)
+            row["grants"]["water"] = "d"*32
+            row["capabilities"].append("water")
         tiles = [[3,7],[4,7],[5,7]]
-        def work(seat,action,points,*,day,handoff=None):
+        def work(seat,action,points,*,day,handoff=None,team,expected):
+            self.assertEqual(team, dict(p2=0,p3=0,p4=0))
             if seat != "p2":
                 self.assertEqual(handoff["seat"], "p2")
                 self.assertEqual(handoff["remaining"],points)
             if seat == "p4":
                 self.assertEqual(handoff["unknown"],[tiles[1]])
                 self.assertEqual(points,tiles[2:])
+                self.assertEqual(handoff["attempted"][-1]["request"], "issued-p3")
             uncertain = seat=="p3"
+            game.native["farmUpdated"] += 1
             return dict(seat=seat, action=action, done=[] if uncertain else points[:1],
+                        session=expected["session"], routine=expected["routine"], farmUpdated=expected["farmUpdated"],
+                        attempted=[*(handoff or {}).get("attempted", []),dict(tile=points[0],request="issued-"+seat)],
+                        skipped=[],
                         remaining=points[1:], unknown=points[:1] if uncertain else [])
         with patch.object(crew, "work_tiles", side_effect=work):
             result=tasks.relay("p2", "water", tiles)
         self.assertEqual(result["status"],"partial")
         self.assertEqual(result["done"],tiles[::2])
         self.assertEqual(result["unknown"],[tiles[1]])
+
+    def test_fourth_seat_stock_uses_only_current_local_screen(self):
+        row = dict(name="玉米", farmer="-911122233344455566", screen=7, manual=0, day=2, updated=1000000,
+                   map="Farm", tile=[3,7], sample=10, phase="ready", nextSeq=1, active=None, sleep="awake",
+                   capacity=2, space=1, emptySlots=[0], items=[dict(id="(O)24", quality=2, count=1, slot=1, stamp="p4")])
+        native = dict(v=1, seq=1, seats=dict(p4=row), night=dict(day=2, due=False, changingDay=False))
+        frame = dict(save=crew.SAVE, time=900, paused=False, routine=dict(id="round", manual={}),
+                     control=dict(session="f"*32, day=2, players=dict(p1=dict(name=crew.HOST)), native=native))
+        with patch("farm_actions._host", return_value=frame), patch("farm_gateway.time.time", return_value=1000):
+            self.assertEqual(tasks.stock("p4")["items"], row["items"])
+            with self.assertRaises(RuntimeError):
+                tasks.stock("p2")
+            native["seats"]["p3"] = dict(row, name="小麦", screen=6)
+            with self.assertRaises(RuntimeError):
+                tasks.stock("p4")

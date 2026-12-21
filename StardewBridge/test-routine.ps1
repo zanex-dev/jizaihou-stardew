@@ -1,4 +1,4 @@
-param([string]$Game = "${env:ProgramFiles(x86)}\Steam\steamapps\common\Stardew Valley")
+param([string]$Game = "${env:ProgramFiles(x86)}\Steam\steamapps\common\Stardew Valley", [switch]$FixtureOnly)
 $ErrorActionPreference = 'Stop'
 $refs = foreach ($name in 'System.Private.CoreLib','mscorlib','netstandard','System.Runtime','System.Collections',
     'System.ObjectModel','System.Text.Json','System.Memory','MonoGame.Framework','Stardew Valley','StardewValley.GameData','xTile',
@@ -10,14 +10,16 @@ $src = [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText(
     [IO.File]::ReadAllText($path),[Microsoft.CodeAnalysis.CSharp.CSharpParseOptions]::Default,$path)
 $options = [Microsoft.CodeAnalysis.CSharp.CSharpCompilationOptions]::new(
     [Microsoft.CodeAnalysis.OutputKind]::DynamicallyLinkedLibrary)
-$dependencies = foreach ($name in 'Budget.cs','Seats.cs','CommunityNeeds.cs') {
+$dependencies = foreach ($name in 'Budget.cs','Seats.cs','CommunityNeeds.cs','Depot.cs') {
     [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText([IO.File]::ReadAllText((Join-Path $PSScriptRoot $name)))
 }
-$build = [Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('RoutineCheck',
-    [Microsoft.CodeAnalysis.SyntaxTree[]]@($src,$dependencies[0],$dependencies[1],$dependencies[2]),[Microsoft.CodeAnalysis.MetadataReference[]]$refs,$options)
-$result = $build.Emit([IO.Stream]::Null)
-if (!$result.Success) { throw ($result.Diagnostics -join [Environment]::NewLine) }
-Write-Output 'FarmRoutine compiled against the installed game.'
+if (!$FixtureOnly) {
+    $build = [Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('RoutineCheck',
+        [Microsoft.CodeAnalysis.SyntaxTree[]]($dependencies + $src),[Microsoft.CodeAnalysis.MetadataReference[]]$refs,$options)
+    $result = $build.Emit([IO.Stream]::Null)
+    if (!$result.Success) { throw ($result.Diagnostics -join [Environment]::NewLine) }
+    Write-Output 'FarmRoutine compiled against the installed game.'
+}
 
 # 在内存中运行产品的快照逻辑。模拟地图与原版判定的返回值，不接触存档。
 $fixture = @'
@@ -57,7 +59,7 @@ namespace StardewValley.TerrainFeatures {
             return entries;
         }
     }
-    public class HoeDirt {
+    public partial class HoeDirt {
         public Crop crop=new();
         public bool Wet,Ready,Needs=true;
         public bool isWatered()=>Wet;
@@ -76,10 +78,15 @@ namespace StardewValley.Tools {
 namespace StardewValley {
     public enum Season { Spring, Summer, Fall, Winter }
     public class ObjectData { public string Name; public int Price; }
-    public class Object {
+    public class Item {
         public string ItemId,Name,DisplayName;
         public string QualifiedItemId=>"(O)"+ItemId;
-        public int Quality,Stack=1;
+        public int Stack=1;
+        public readonly string Stamp=Guid.NewGuid().ToString("N");
+    }
+    public class Object:Item {
+        public const int SeedsCategory=-74;
+        public int Quality,Category=SeedsCategory;
         public bool IsRecipe,specialItem,Weed;
         public bool IsWeeds()=>Weed;
         public Flag questItem=new();
@@ -91,17 +98,17 @@ namespace StardewValley {
     public class CropID { public string Value; }
     public class Crop {
         public Flag dead=new(),forageCrop=new();
-        public CropID indexOfHarvest=new();
+        public CropID indexOfHarvest=new(),netSeedIndex=new();
         public bool Wild;
         public bool isWildSeedCrop()=>Wild;
         public CropData Data=new();
         public CropData GetData()=>Data;
     }
-    public class Tool { public string Name,DisplayName; }
-    public class Farmer {
+    public class Tool:Item { public Farmer User; public Farmer getLastFarmerToUse()=>User; }
+    public partial class Farmer {
         public long UniqueMultiplayerID;
         public Point TilePoint;
-        public List<object> Items=new();
+        public List<Item> Items=new();
         public int Space,Money;
         public Farm currentLocation;
         public Rectangle GetBoundingBox()=>new(TilePoint.X*64+8,TilePoint.Y*64+16,48,32);
@@ -124,12 +131,14 @@ namespace StardewValley {
         public int LayerHeight=>Tiles.GetLength(1);
     }
     public class Farm {
+        public string NameOrUniqueName="Farm";
         public Tiles terrainFeatures=new();
         public FakeMap Map=new();
         public Dictionary<Vector2,Object> Objects=new();
         public Dictionary<long,FarmAnimal> animals=new();
         public Dictionary<Vector2,CollisionMask> Obstacles=new();
         public HashSet<Vector2> Walls=new();
+        public List<Point> warps=new();
         public HashSet<Vector2> Denied=new(),WaterTiles=new(),Sources=new(),BackWater=new(),Warp=new();
         public bool CanPlantSeedsHere(string id,int x,int y,bool pot,out string text){
             text=null;
@@ -157,7 +166,7 @@ namespace StardewValley {
         public bool isTilePassable(Vector2 tile)=>!Walls.Contains(tile);
         public bool IsTileOccupiedBy(Vector2 tile,CollisionMask mask)=>(Obstacles.GetValueOrDefault(tile)&mask)!=0;
     }
-    public static class Game1 {
+    public static partial class Game1 {
         public static Farm Farm;
         public static int year=2,dayOfMonth=7,viewport;
         public static Season season;
@@ -167,6 +176,7 @@ namespace StardewValley {
     }
 }
 namespace StardewBridge {
+    internal static class Depot { public static string Stamp(Item item)=>item.Stamp; }
     internal static class Budget { public static int Limit;public static int GoldLimit()=>Limit; }
     internal static class CommunityNeeds {public static object Read()=>new {state="closed",needs=Array.Empty<object>()};}
     public static class RoutineChecks {
@@ -218,6 +228,13 @@ namespace StardewBridge {
             Check(cells.GetArrayLength()==5,"only live actionable crops on open tiles");
             Check(old.GetProperty("pets").GetInt32()==1,"unpetted outdoor animals only");
             var fresh=Snapshot();
+            bool Settled(JsonElement snap,int x){
+                foreach(var t in snap.GetProperty("settled").EnumerateArray())
+                    if(t[0].GetInt32()==x && t[1].GetInt32()==4) return true;
+                return false;
+            }
+            Check(Settled(old,2) && !Settled(old,1) && Settled(fresh,1),
+                "newly watered crop visible without creating a new task");
             Check(fresh.GetProperty("pets").GetInt32()==0 && fresh.GetProperty("crops").GetArrayLength()==4,"refresh without changing an earlier snapshot");
 
             var me=new Farmer{Space=7,TilePoint=new(6,12)};
@@ -237,13 +254,16 @@ namespace StardewBridge {
             for(int i=0;i<12;i++)me.Items.Add(null);
             var first=new WateringCan("Gold Watering Can",3);
             me.Items.Add(first);me.Items.Add(new WateringCan("Copper Watering Can",28));
-            Check(Water()==3,"first partial match across the whole inventory");
+            Check(Water()==3 && Worker().GetProperty("canSlot").GetInt32()==12,
+                "upgraded can outside first toolbar row");
             var exact=new WateringCan("Watering Can",0);
-            me.Items.Add(exact);Check(Water()==0,"exact name wins even when empty");
-            first.DisplayName="WATERING CAN";Check(Water()==3,"match display name without case");
+            me.Items.Add(exact);Check(Water()==3,"later exact name does not select an empty can");
+            first.DisplayName="WATERING CAN";first.Name="金质洒水壶";
+            Check(Water()==3 && Worker().GetProperty("canStamp").GetString()==first.Stamp,"localized tool identity");
             first.IsBottomless=true;Check(Water()==999,"bottomless can");
             me.Items.Clear();me.Items.Add(new Tool{Name="Watering Can"});me.Items.Add(first);
-            Check(Water()==0,"never report water from a different tool than MCP selects");
+            Check(Water()==999 && Worker().GetProperty("canSlot").GetInt32()==1,"wrong tool class cannot mask can");
+            me.Items.RemoveAt(1);Check(Water()==0,"an exact tool name alone is insufficient");
             farm=Game1.Farm=new Farm();
             for(int y=0;y<50;y++)for(int x=0;x<50;x++)farm.terrainFeatures[new(x,y)]=new HoeDirt();
             var large=Snapshot();
@@ -253,6 +273,7 @@ namespace StardewBridge {
             Supplies();
             Growing();
             Produce();
+            PlantIdentity();
             CommunityCrops();
             return checks;
         }
@@ -318,24 +339,30 @@ namespace StardewBridge {
             StardewValley.Object Seed(string id,int quality=0)=>new(){ItemId=id,Name=Game1.objectData[id].Name,Stack=6,Quality=quality};
             var protectedSeed=Seed("484");protectedSeed.questItem.Value=true;
             var recipe=Seed("491");recipe.IsRecipe=true;
-            me.Items.AddRange(new object[]{can,null,Seed("472",2),Seed("472"),new StardewValley.Object{ItemId="499"},
+            me.Items.AddRange(new Item[]{can,null,Seed("472",2),Seed("472"),new StardewValley.Object{ItemId="499"},
                 protectedSeed,Seed("484"),recipe,Seed("491")});
             var seeds=Worker().GetProperty("seeds");
-            Check(seeds.GetArrayLength()==2 && seeds[0].GetProperty("quality").GetInt32()==2 &&
-                  seeds[0].GetProperty("slot").GetInt32()==2 && seeds[1].GetProperty("slot").GetInt32()==3,"preserve MCP slot order and block shadowed quest seeds");
-            Check(seeds[1].GetProperty("name").GetString()=="Parsnip Seeds" && seeds[1].GetProperty("id").GetString()=="472" &&
-                  seeds[1].GetProperty("stack").GetInt32()==6 && seeds[1].GetProperty("quality").GetInt32()==0,"ordinary seed stack details");
+            Check(seeds.GetArrayLength()==3 && seeds[0].GetProperty("slot").GetInt32()==3 &&
+                  seeds[1].GetProperty("slot").GetInt32()==6 && seeds[2].GetProperty("slot").GetInt32()==8,
+                  "exclude quality, quest and recipe slots while retaining independent stacks");
+            Check(seeds[0].GetProperty("name").GetString()=="Parsnip Seeds" && seeds[0].GetProperty("id").GetString()=="472" &&
+                  seeds[0].GetProperty("stack").GetInt32()==6 && seeds[0].GetProperty("quality").GetInt32()==0 &&
+                  seeds[0].GetProperty("stamp").GetString()==me.Items[3].Stamp,"ordinary seed stack identity");
             var blocked=Worker().GetProperty("blockedSeeds");
-            Check(blocked.GetArrayLength()==2 && blocked.ToString().Contains("484") && blocked.ToString().Contains("491"),
-                  "do not buy seeds shadowed by a recipe or quest stack");
+            Check(blocked.GetArrayLength()==3 && blocked.ToString().Contains("472") && blocked.ToString().Contains("484") &&
+                  blocked.ToString().Contains("491"),"protect purchases around quality, recipe or quest stacks");
             farm.Sources.Add(new(5,4));farm.WaterTiles.Add(new(4,5));
             farm.Sources.Add(new(6,5));farm.BackWater.Add(new(6,5));farm.Obstacles[new(6,5)]=CollisionMask.Objects;
             farm.WaterTiles.Add(new(7,5));farm.Sources.Add(new(7,5));
             farm.BackWater.Add(new(5,8));farm.Sources.Add(new(5,8));
+            farm.Obstacles[new(5,4)]=CollisionMask.Buildings;
+            Check(Refill().GetProperty("x").GetInt32()==5 && Refill().GetProperty("y").GetInt32()==4,
+                  "game-approved source including well without water tile");
+            farm.Sources.Remove(new(5,4));
             var source=Refill();
             Check(source.GetProperty("x").GetInt32()==5 && source.GetProperty("y").GetInt32()==8 &&
                   source.GetProperty("standX").GetInt32()==5 && source.GetProperty("standY").GetInt32()==7 &&
-                  source.GetProperty("distance").GetInt32()==2,"nearest reachable shore must work for both game and MCP");
+                  source.GetProperty("distance").GetInt32()==2,"skip unreplenishable water and obstructed source");
             farm.Obstacles.Remove(new(6,5));
             Check(Worker().GetProperty("capacity").GetInt32()==55 && Refill().GetProperty("distance").GetInt32()==0,"adjacent refill with empty can");
             can.WaterLeft=1; Check(Refill().ValueKind==JsonValueKind.Null,"skip shore search until can is empty");
@@ -346,8 +373,57 @@ namespace StardewBridge {
             can.IsBottomless=true;Check(Worker().GetProperty("capacity").GetInt32()==999 && Refill().ValueKind==JsonValueKind.Null,"no refill for a bottomless can");
             can.IsBottomless=false;can.WaterLeft=0;farm.Obstacles[new(6,5)]=CollisionMask.Objects;farm.Warp.Add(new(5,6));farm.Walls.Add(new(5,4));
             Check(Refill().ValueKind==JsonValueKind.Null,"never cross a warp to find water");
+            farm.Warp.Clear();farm.warps.Add(new(5,6));
+            Check(Refill().ValueKind==JsonValueKind.Null,"never cross a map exit to find water");
+            farm.warps.Clear();farm.Map.Tiles[5,6]=new();farm.Map.Tiles[5,6].Properties["TemporaryBarrier"]="T";
+            Check(Refill().ValueKind==JsonValueKind.Null,"temporary barrier between actor and source");
         }
 
+        static void PlantIdentity(){
+            var farm=Game1.Farm=new Farm();
+            Game1.objectData["24"]=new ObjectData{Price=35};
+            var soil=new HoeDirt();
+            Crop Fresh(){
+                var crop=new Crop();
+                crop.indexOfHarvest.Value="24";
+                return crop;
+            }
+            soil.crop=Fresh();
+            farm.terrainFeatures[new(3,4)]=soil;
+            JsonElement Plants()=>Snapshot().GetProperty("plants");
+            string Id(){
+                var row=Plants()[0];
+                Check(row.GetArrayLength()==3 && row[0].GetInt32()==3 && row[1].GetInt32()==4,"plant tuple");
+                string id=row[2].GetString();
+                Check(Guid.TryParseExact(id,"N",out var key) && key.ToString("N")==id,"canonical plant id");
+                return id;
+            }
+            Check(FarmRoutine.KnownPlant(soil.crop)==null,"never issue a new identifier for an unobserved crop");
+            var initial=Id();
+            Check(FarmRoutine.KnownPlant(soil.crop)==initial && FarmRoutine.KnownPlant(Fresh())==null,
+                "receipt can use exactly the observed instance");
+            soil.Wet=true;
+            Check(Id()==initial,"identity survives watering");
+            Game1.dayOfMonth++;
+            soil.Ready=true;soil.Needs=false;
+            farm.Obstacles[new(3,4)]=CollisionMask.Farmers;
+            Check(Id()==initial,"same crop on next day, even while occupied");
+            soil.crop=Fresh();
+            var replacement=Id();
+            Check(replacement!=initial,"same item replanted in same soil gets a fresh identity");
+            FarmRoutine.ResetPlants();
+            Check(FarmRoutine.KnownPlant(soil.crop)==null,"title invalidates old receipt identifiers");
+            Check(Id()!=replacement,"reloading clears identities");
+            soil.crop.Data.RegrowDays=3;Check(Plants().GetArrayLength()==0,"regrowing crop skipped");
+            soil.crop=Fresh();soil.crop.Wild=true;Check(Plants().GetArrayLength()==0,"wild crop skipped");
+            soil.crop=Fresh();soil.crop.dead.Value=true;Check(Plants().GetArrayLength()==0,"dead crop skipped");
+            soil.crop=Fresh();soil.crop.Data.HarvestMethod=HarvestMethod.Scythe;
+            Check(Plants().GetArrayLength()==0,"scythe-only crop skipped");
+            soil.crop=Fresh();soil.crop.indexOfHarvest.Value="unknown";
+            Check(Plants().GetArrayLength()==0,"unknown live product skipped");
+            soil.crop=null;Check(Plants().GetArrayLength()==0,"cleared plot has no identity");
+            Game1.dayOfMonth--;
+        }
         static void Produce(){
             var farm=Game1.Farm=new Farm();
             var dirt=new HoeDirt{Ready=true,Needs=false};
@@ -442,16 +518,20 @@ namespace StardewBridge {
             var me=new Farmer();
             JsonElement Worker()=>JsonSerializer.SerializeToElement(FarmRoutine.Worker(me));
             me.Items.Add(new Hoe{Name="Steel Hoe"});
-            Check(Worker().GetProperty("hoe").GetBoolean(),"upgraded hoe by partial name");
+            Check(Worker().GetProperty("hoe").GetBoolean() && Worker().GetProperty("hoeSlot").GetInt32()==0,
+                  "upgraded hoe by type");
             me.Items.Add(new Tool{Name="Hoe"});
-            Check(!Worker().GetProperty("hoe").GetBoolean(),"never use a different tool on exact name collision");
+            Check(Worker().GetProperty("hoeStamp").GetString()==me.Items[0].Stamp,"name collision does not select wrong tool");
             me.Items.Add(new StardewValley.Object{ItemId="481",Name="Blueberry Seeds",Stack=2});
             Check(Worker().GetProperty("seeds")[0].GetProperty("id").GetString()=="481","additional ordinary stack");
             me.Items.Insert(0,new StardewValley.Object{ItemId="499",Name="Ancient Seeds",DisplayName="BLUEBERRY SEEDS"});
-            Check(Worker().GetProperty("blockedSeeds").ToString().Contains("481"),"MCP sees exact display name collision");
+            Check(Worker().GetProperty("seeds").GetArrayLength()==1 &&
+                  Worker().GetProperty("seeds")[0].GetProperty("slot").GetInt32()==3 &&
+                  !Worker().GetProperty("blockedSeeds").ToString().Contains("481"),"unrelated display name cannot mask real seed");
             me.Items.RemoveAt(0);
             me.Items.Insert(0,new StardewValley.Object{ItemId="481",Name="Blueberry Seeds",questItem=new(){Value=true}});
-            Check(Worker().GetProperty("blockedSeeds").ToString().Contains("481"),"no protected stack purchase or sow");
+            Check(Worker().GetProperty("blockedSeeds").ToString().Contains("481") &&
+                  Worker().GetProperty("seeds")[0].GetProperty("slot").GetInt32()==3,"quest stack not offered for planting");
             me.Items.RemoveAt(0);
             void Protected(string reason,Action<StardewValley.Object> mark){
                 var seed=new StardewValley.Object{ItemId="481",Name="Blueberry Seeds"};
@@ -459,7 +539,9 @@ namespace StardewBridge {
                 me.Items.Insert(0,seed);
                 var data=Worker();
                 Check(data.GetProperty("blockedSeeds").ToString().Contains("481") &&
-                      data.GetProperty("seeds").GetArrayLength()==0,"reject ordinary-looking seeds with "+reason);
+                      data.GetProperty("seeds").GetArrayLength()==1 &&
+                      data.GetProperty("seeds")[0].GetProperty("stamp").GetString()==me.Items[3].Stamp,
+                      "reject ordinary-looking seeds with "+reason);
                 me.Items.RemoveAt(0);
             }
             Protected("special flag",s=>s.specialItem=true);
@@ -468,6 +550,7 @@ namespace StardewBridge {
             Protected("held item",s=>s.heldObject.Value="item");
             Protected("preserve type",s=>s.preserve.Value="jam");
             Protected("mod data",s=>s.modData.Set=true);
+            Protected("wrong category",s=>s.Category=0);
 
             TerrainTile ground=new();ground.TileIndexProperties["Diggable"]="T";
             for(int x=0;x<19;x++)farm.Map.Tiles[x,4]=ground;
@@ -493,6 +576,7 @@ namespace StardewBridge {
     }
 }
 '@
+if ($FixtureOnly) { return $fixture }
 $tests = [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($fixture)
 $mock = [Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('RoutineOffline',
     [Microsoft.CodeAnalysis.SyntaxTree[]]@($src,$tests),[Microsoft.CodeAnalysis.MetadataReference[]]$refs[0..8],$options)

@@ -11,11 +11,14 @@ import time
 from uuid import uuid4
 
 import farm_crew as crew
+from farm_gateway import Gateway
 import farm_models
 from jizaihou.protocol.jrp import JrpLoopbackClient
 
 ENDPOINT = "127.0.0.1:8771"
 SEATS = ("p1", *crew.SEATS)
+_TEAM_BUTTONS = {"ship.walk", "ship.send", "trip.bus", "trip.in", "trip.out", "trip.pick", "trip.return",
+                 "festival.enterguard", "festival.enterdelve", "festival.enterexpedition"}
 FESTIVALS = {"festival_spring13": "复活节", "festival_spring24": "花舞节", "festival_summer11": "夏威夷宴会",
              "festival_summer28": "月光水母起舞", "festival_fall16": "展览会", "festival_fall27": "万灵节",
              "festival_winter8": "冰雪节", "festival_winter25": "冬日星盛宴"}
@@ -32,26 +35,46 @@ def list_actions(seat="p1", *, read=None):
     if not crew.SAVE or not crew.HOST or not frame or frame.get("save") != crew.SAVE:
         raise RuntimeError("请先进入指定农场，核对 STARDEW_TRIO_SAVE 和 STARDEW_TRIO_HOST。")
     control = frame.get("control") or {}
-    view = control.get("players", {}).get(seat)
-    if (control.get("players", {}).get("p1", {}).get("name") != crew.HOST
-            or not view or view["name"] != (crew.HOST if seat == "p1" else crew.SEATS[seat])):
+    players = control.get("players") or {}
+    view = players.get(seat) or {}
+    if ((players.get("p1") or {}).get("name") != crew.HOST or not control.get("session")
+            or view.get("name") != (crew.HOST if seat == "p1" else crew.SEATS[seat])):
         raise RuntimeError("席位尚未就绪，请核对玩家名字和桥接版本。")
     return {**view, "session": control["session"], "seat": seat,
             **{k: frame.get(k) for k in ("save", "time", "orders", "paused", "baitChest")}}
 
 
-def submit(seat, id, confirmed=False, *, read=None):
-    view = list_actions(seat, read=read)
-    choice = next((b for b in view["buttons"] if b["id"] == id), None)
-    if view["paused"] or not choice:
+def submit(seat, id, confirmed=False, *, read=None, team=None):
+    """只投递一次并返回本单首份原始回执。started、submitted 仍需由调用者核对实际效果。"""
+    if team is not None:
+        frame = (read or _host)()
+        view = list_actions(seat, read=lambda: frame)
+    else:
+        view = list_actions(seat, read=read)
+    matches = [b for b in view["buttons"] if b["id"] == id]
+    if view["paused"] is not False or len(matches) != 1:
         raise RuntimeError("已暂停或操作已变化，请重新查看选项。")
-    if choice["confirm"] and confirmed is not True:
+    choice = matches[0]
+    if choice["confirm"] is not False and confirmed is not True:
         raise ValueError("请确认本次操作和代价后再提交。")
+    stopping = choice["op"] == "play.stop"
+    if stopping and (not choice.get("target") or choice["target"] != view.get("activeRequest")):
+        raise RuntimeError("本席执行中的请求已变化，未发送停止操作。")
     session = view["session"]
-    if not re.fullmatch("[0-9a-f]{32}", session):
+    if not isinstance(session, str) or not re.fullmatch("[0-9a-f]{32}", session):
         raise RuntimeError("无效的游戏会话。")
     request = uuid4().hex
     data = dict(request=request, id=id, confirmed=confirmed is True, expires=int(time.time()*1000)+7000)
+    if team is not None:
+        if choice["op"] not in _TEAM_BUTTONS or not isinstance(team, dict) or seat not in team:
+            raise ValueError("请核对日程团队和本席操作。")
+        row = Gateway(lambda: frame).view(seat)
+        if row["seatConflict"] or any(
+                s not in crew.SEATS or s not in ("p2", "p3", "p4") or type(n) is not int or not 0 <= n <= 2147483647
+                or type(row["teamManual"].get(s, 0)) is not int or row["teamManual"].get(s, 0) != n
+                for s, n in team.items()):
+            raise RuntimeError("团队成员或接管记录已变化。")
+        data.update(routine=row["routine"], team=dict(team))
     path = Path(tempfile.gettempdir()) / f"stardew-trio-{session}-{seat}.action"
     draft = path.with_suffix(f".{request}.tmp")
     draft.write_text(json.dumps(data), encoding="utf8")
@@ -69,53 +92,160 @@ def submit(seat, id, confirmed=False, *, read=None):
         if now["session"] != session:
             break
         receipt = now.get("receipt")
-        if receipt and receipt["request"] == request:
+        if isinstance(receipt, dict) and receipt.get("request") == request:
+            # 旧按钮已失效时桥接端无法再解析操作，仍可原样返回本单的明确拒绝。
+            if receipt.get("phase") == "rejected" and receipt.get("op") is None:
+                return receipt
+            if (receipt.get("op") != choice["op"] or
+                    stopping and receipt.get("phase") == "cancelled" and receipt.get("target") != choice["target"]):
+                raise RuntimeError("回执的操作或停止目标不符，请核对本席，勿重复提交。")
             return receipt
     raise RuntimeError("未收到本次回执。请先在游戏核对，别重复提交。")
 
 
-def festival(seat, action, confirmed=False, eggs=1):
-    """仅调用本席上游公开的日历和节庆工具。展览会离场须由持有展品信息的桥接端处理。"""
-    if seat not in crew.SEATS:
-        raise ValueError("StardewMCP 节庆命令需要已配置的助手席位，房主请用游戏内操作或派单台。")
+def _festival_view(seat, frame, gateway):
+    view = list_actions(seat, read=lambda: frame)
+    control = frame["control"]
+    native = control.get("native") or {}
+    if seat == "p1":
+        world = native.get("host") or {}
+        day = control.get("day")
+        stamp = native.get("hostUpdated")
+        if (type(native.get("v")) is not int or native["v"] != 1 or world.get("name") != crew.HOST
+                or (frame.get("host") or {}).get("map") != view.get("map")
+                or type(stamp) is not int or not 0 <= int(time.time()*1000) - stamp <= 3000
+                or type(day) is not int or day < 0):
+            raise RuntimeError("未核实本局房主和日期。")
+        return dict(view, world=world, worldUpdated=stamp, scope=(view["session"], day))
+    # 节庆用按钮协议，普通作业授权此时可以为空。仍用同一帧核实本地助手、接管和日期。
+    row = gateway.view(seat)
+    if row["seatConflict"] or row.get("map") != view.get("map"):
+        raise RuntimeError("本席角色或地图不一致，请核对分屏。")
+    return dict(view, world=row.get("world"), worldUpdated=row.get("worldUpdated"),
+                occupied=row.get("dialogue") is not False or row.get("menu") or row.get("active"),
+                scope=tuple(row[k] for k in ("session", "day", "routine", "farmer", "screen", "manual")))
+
+
+def _festival_button(view, action, eggs):
+    event = view.get("festival") or {}
+    key, control = event.get("id"), event.get("control")
+    panel = (view.get("panels") or {}).get("festival") or {}
+    if (key not in FESTIVALS or event.get("free") is not True or not view.get("map")
+            or view["paused"] is not False or view.get("busy") is not False or view.get("activeRequest")
+            or view.get("occupied") or view.get("focused") is not True or view.get("menu") or view.get("minigame")):
+        raise RuntimeError("请核对节庆场地、所选分屏和菜单，保持游戏前台且可自由操作。")
+    if action == "eggs":
+        timer, score = panel.get("remainingMs"), panel.get("score")
+        if (key != "festival_spring13" or control != "eggHunt" or panel.get("phase") != "eggHunt"
+                or type(timer) is not int or timer <= 0 or type(score) is not int or score < 0):
+            raise RuntimeError("请等待复活节寻蛋倒计时结束，并核对本席分数和剩余时间。")
+    elif control in ("eggHunt", "iceFishing"):
+        raise RuntimeError("比赛中请先完成当前活动。")
+    elif action == "start":
+        if view["seat"] != "p1":
+            raise RuntimeError("只有房主能与镇长交谈，须由房主在游戏中亲自确认开场。")
+        if key in ("festival_fall16", "festival_fall27", "festival_winter25"):
+            raise RuntimeError("评审、迷宫和交换礼物请在游戏里亲自开始。")
+    elif key == "festival_fall16":
+        if (control != "fair" or panel.get("phase") != "fair" or panel.get("judging") is not False
+                or type(panel.get("count")) is not int or panel["count"] != 0
+                or panel.get("display") != [None]*9 or panel.get("held") is not None):
+            raise RuntimeError("请等评审结束，取清展品并放回手持物。")
+    op = "festival.mayor" if action == "start" else "festival." + action
+    matches = [b for b in view.get("buttons", []) if b.get("op") == op and b.get("confirm") is True
+               and (action != "eggs" or type(b.get("max")) is int and b["max"] == eggs)]
+    if len(matches) != 1 or not matches[0].get("id"):
+        raise RuntimeError("未找到本席唯一可确认的节庆操作，请刷新现场。")
+    return matches[0]
+
+
+def festival(seat, action, confirmed=False, eggs=1, *, read=None):
+    """只操作指定屏当前发布的按钮。与镇长交谈、离场请求均不代替玩家同意。"""
+    if seat not in SEATS or seat == "p1" and action not in ("calendar", "start"):
+        raise ValueError("请选择已配置的助手席位。房主可以查日历或与镇长交谈。")
     if action not in ("calendar", "start", "leave", "eggs") or type(eggs) is not int or not 1 <= eggs <= 12:
         raise ValueError("节庆命令或寻蛋数量无效，单次可找 1 至 12 枚。")
-    if action != "calendar" and confirmed is not True:
+    read = read or _host
+    frame = None
+    gateway = Gateway(read=lambda: frame)
+    if action == "calendar":
+        frame = read()
+        view = _festival_view(seat, frame, gateway)
+        world, stamp = view["world"] or {}, view["worldUpdated"]
+        if (type(stamp) is not int or not 0 <= int(time.time()*1000) - stamp <= 3000
+                or world.get("name") != view["name"] or not isinstance(world.get("calendar"), list)):
+            raise RuntimeError("本席日历尚未更新，请核对农场与日期。")
+        return dict(seat=seat, ok=True, **{k: world.get(k) for k in ("year", "season", "dayOfMonth", "calendar")})
+    if confirmed is not True:
         raise ValueError("请核对当前节日和全部队友的准备情况，加 --confirm 确认一次。")
+
     with crew.control_lock():
-        catalog = crew.list_tools(seat)
-        _, _, me = crew.check(seat, wait=False)
-        if action == "calendar":
-            text, ok = crew.call(seat, "calendar", catalog=catalog)
-            return dict(seat=seat, ok=ok, calendar=text)
-        view = list_actions(seat)
-        event = view.get("festival") or {}
-        key = event.get("id")
-        if (key not in FESTIVALS or not event.get("free") or view.get("paused") or view.get("busy")
-                or not view.get("focused") or me.get("menu") or me.get("dialogue") or view.get("menu")
-                or view.get("minigame") or me.get("location") != view.get("map")):
-            raise RuntimeError("请核对节庆场地、所选分屏和菜单，保持游戏前台且可自由操作。")
+        frame = read()
+        before = now = _festival_view(seat, frame, gateway)
+        button = _festival_button(before, action, eggs)
+        event = before["festival"]["id"]
         if action == "eggs":
-            if key != "festival_spring13" or event.get("control") != "eggHunt":
-                raise RuntimeError("请等待复活节寻蛋倒计时结束。")
-        elif event.get("control") in ("eggHunt", "iceFishing"):
-            raise RuntimeError("比赛中请先完成当前活动。")
-        if action == "start" and key in ("festival_fall16", "festival_fall27", "festival_winter25"):
-            raise RuntimeError("评审、迷宫和交换礼物请在游戏里亲自开始。")
-        if action == "leave" and key == "festival_fall16":
-            raise RuntimeError("展品取清后，请用节庆页的离场按钮。")
-        args = dict(action=action, reason=f"Festival {action} at my host's request")
-        if action == "eggs":
-            args["max"] = eggs
-        text, ok = crew.call(seat, "festival", catalog=catalog, **args)
-        result = dict(seat=seat, event=FESTIVALS[key], action=action, upstream_ok=ok, report=text)
-        try:
-            after = list_actions(seat)
-        except (OSError, ValueError, RuntimeError):
-            after = {}
-        result["after"] = ({k: after.get(k) for k in ("map", "festival", "menu")}
-                           if after.get("session") == view["session"] else "本局状态待核对，请勿重发")
-        return result
+            start = before["panels"]["festival"]["score"]
+
+        first = True
+        def refresh():
+            nonlocal first, frame, now
+            # 交给 submit 的正是刚刚确认的那一帧。以后只查询本次请求。
+            if first:
+                first = False
+                return frame
+            frame = read()
+            now = _festival_view(seat, frame, gateway)
+            if now["scope"] != before["scope"]:
+                raise RuntimeError("本局、席位或接管状态已变化，请核对游戏，勿重复提交。")
+            return frame
+
+        receipt = submit(seat, button["id"], True, read=refresh)
+
+    request = receipt["request"]
+    phase, reason, quantity = receipt.get("phase"), receipt.get("reason"), receipt.get("quantity")
+    result = dict(seat=seat, event=FESTIVALS[event], eventId=event, action=action, request=request, op=button["op"])
+    if action == "eggs":
+        # 游戏端最多寻蛋 55 秒。首个 started 回执与实际得分可以相隔很多帧。
+        deadline = time.monotonic()+56
+        while phase == "started":
+            if (time.monotonic() >= deadline or now.get("activeRequest") != request
+                    or reason != "hunting" or now.get("busy") is not True):
+                phase, reason, quantity = "unknown", "hunt_unconfirmed", None
+                break
+            time.sleep(.2)
+            refresh()
+            receipt = now.get("receipt") or {}
+            if receipt.get("request") != request or receipt.get("op") != button["op"]:
+                phase, reason, quantity = "unknown", "receipt_changed", None
+                break
+            phase, reason, quantity = receipt.get("phase"), receipt.get("reason"), receipt.get("quantity")
+        panel = (now.get("panels") or {}).get("festival") or {}
+        score = panel.get("score")
+        result.update(scoreBefore=start, scoreAfter=score, remainingMs=panel.get("remainingMs"))
+        current = now.get("festival") or {}
+        same_hunt = (now.get("map") == before["map"] and current.get("id") == event
+                     and current.get("control") == panel.get("phase") == "eggHunt")
+        valid = (type(quantity) is int and 0 <= quantity <= eggs and
+                 phase in ("completed", "blocked", "rejected", "cancelled", "unknown", "interrupted"))
+        if phase == "completed":
+            valid = valid and reason == "egg_limit" and quantity == eggs
+        if quantity:
+            valid = (valid and same_hunt and type(score) is int and score-start == quantity
+                     and not now.get("activeRequest") and now.get("busy") is False)
+        if not valid:
+            phase, reason, quantity = "unknown", reason if phase == "unknown" else "score_unverified", None
+    elif (phase == "submitted" and reason != ("talked_to_mayor" if action == "start" else "leave_requested")
+          or phase not in ("submitted", "blocked", "rejected", "cancelled", "unknown", "interrupted")):
+        phase, reason, quantity = "unknown", "unverified", None
+    result.update(phase=phase, reason=reason, quantity=quantity,
+                  after={k: now.get(k) for k in ("map", "festival", "menu")})
+    if phase == "submitted":
+        result["next"] = ("请房主在游戏内核对镇长对话并亲自决定是否开场。" if action == "start" else
+                          "已请求离场，请在游戏内核对提示和队友的准备情况。")
+    elif phase == "unknown":
+        result["next"] = "请先核对游戏中的本席进度，勿重复提交。"
+    return result
 
 
 # 顺序也是本地优先级。只建议明确的节庆输入，消费、送礼、离场和个人答复留给玩家。
@@ -144,9 +274,7 @@ def _low_health(panel):
     return type(hp) is int and type(top) is int and top > 0 and hp * 100 <= 65 * top
 
 
-def _choices(view, panel, roles, here):
-    targets = {a["label"]: (a.get("args") or {}).get("coverSeat") for a in panel.get("actions", [])
-               if a.get("op") == "festival.cover"}
+def _choices(view, roles, here):
     # 只取当前可点的按钮。同一操作按原版桥接顺序，先取不放楼梯、不进食的选项。
     choices, covers = {}, {}
     for button in view.get("buttons", []):
@@ -154,7 +282,7 @@ def _choices(view, panel, roles, here):
             continue
         op, label = button.get("op"), button["label"]
         if op == "festival.cover":
-            target = targets.get(label)
+            target = button.get("coverSeat")
             if target not in here:
                 continue
             covers.setdefault(target, label)
@@ -224,7 +352,7 @@ def plan_festival(seat="p1", *, use_models=False, read=None):
             roles = ("guard", "retreat")
         elif danger:
             roles = ("cover", "guard")
-        moves, targets = _choices(view, panel, roles, here - {s} - covered)
+        moves, targets = _choices(view, roles, here - {s} - covered)
         if moves:
             options[s] = moves, targets
 
@@ -311,7 +439,7 @@ def main():
     cli.add_argument("--plan", action="store_true", help="只读当前席位的节庆现场，给在线助手建议分工")
     cli.add_argument("--models", action="store_true", help="配合 --plan 使用，向每席模型发送可选动作和必要数值")
     cli.add_argument("--festival", choices=("calendar", "start", "eggs", "leave"),
-                     help="助手查日历、找镇长并确认开场、寻蛋、离场。开场和离场会影响队友")
+                     help="查本席日历、助手寻蛋或请求离场。仅 p1 可与镇长交谈，仍须房主在游戏里亲自确认开场")
     cli.add_argument("--eggs", type=int, help="单次寻蛋上限，默认 1")
     args = cli.parse_args()
     try:

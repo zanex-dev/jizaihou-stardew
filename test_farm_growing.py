@@ -1,9 +1,17 @@
 """田地、购买、普通种子和水壶边界。不连接玩家游戏。"""
 
+from copy import deepcopy
+import json
+from pathlib import Path
+import tempfile
+from threading import Event
+import time
 from unittest import TestCase
 from unittest.mock import patch
 
 import farm_growing as g
+import farm_gateway as gateway
+from farm_receipts import classify
 
 
 class Growing(TestCase):
@@ -28,7 +36,7 @@ class Growing(TestCase):
             crops=[],
         )
         self.cfg = dict(sow=True, refill=True)
-        self.stock = dict(id="472", name="Parsnip Seeds", quality=0, slot=3, stack=4)
+        self.stock = dict(id="472", name="Parsnip Seeds", quality=0, slot=3, stamp="plain", stack=4)
 
     def extra(self, now=920, budget=100, left=8, seen=()):
         return g.extra("p2", self.worker, self.farm, (3, 10, 6, 15), self.cfg, now, left, seen, budget)
@@ -86,7 +94,7 @@ class Growing(TestCase):
     def test_stock_uses_current_ordinary_inventory_before_spending(self):
         self.summer(1)
         peppers = dict(self.stock, id="482", name="Pepper Seeds")
-        self.worker["seeds"] = [peppers, dict(self.stock, id="481", name="Blueberry Seeds", quality=2)]
+        self.worker["seeds"] = [peppers, dict(self.stock, id="481", name="Blueberry Seeds", quality=2, slot=4, stamp="other")]
         self.assertEqual(self.extra()["id"], "484")  # basic stays unchanged
         self.cfg.update(strategy="stock")
         task = self.extra()
@@ -137,7 +145,7 @@ class Growing(TestCase):
         self.farm["day"] = 24
         self.assertIsNone(self.extra())
         self.farm["day"] = 1
-        self.worker["blockedSeeds"] = ["482"]
+        self.worker.update(blockedSeeds=["482"],seeds=[])
         self.assertIsNone(self.extra())
         self.worker["blockedSeeds"] = []
         self.cfg["sow"] = False
@@ -179,7 +187,7 @@ class Growing(TestCase):
             self.season(season, 1, [corn])
             self.assertFalse(g.eligible(self.farm))
         self.season("summer", 1, [corn])
-        for key, value in (("price", 50), ("name", "Corn"), ("qty", True), ("regrow", 3),
+        for key, value in (("price", 50), ("qty", True), ("regrow", 3),
                            ("days", 13), ("value", 80), ("id", "473")):
             with patch.dict(self.farm["catalog"][0], {key: value}):
                 self.assertFalse(g.eligible(self.farm))
@@ -211,10 +219,6 @@ class Growing(TestCase):
         task = self.extra(budget=400)
         self.assertEqual((task["price"], task["qty"]), (200, 2))
         self.assertEqual(self.farm["catalog"][2]["price"], 40)
-        header = "Shop SeedShop — you have 400g\n"
-        self.assertTrue(g.matches(task, header + "Sunflower Seeds: 200g"))
-        self.assertFalse(g.matches(task, header + "Sunflower Seeds: 40g"))
-
     def test_community_remixed_garden_only_uses_original_ordinary_flowers(self):
         self.cfg.update(strategy="community", priority_crops={"(O)593": 1, "(O)595": 1})
         self.worker["limit"] = 400
@@ -268,14 +272,14 @@ class Growing(TestCase):
         self.farm["catalog"] = [berry]
         self.worker["seeds"] = [dict(self.stock,id="481",name="Blueberry Seeds")]
         for key, value in (("days", 2), ("price", 2), ("value", 1000), ("qty", 20), ("regrow", 1),
-                           ("name", "Rare Seed"), ("id", "499"), ("id", "473"), ("id", "479")):
+                           ("id", "499"), ("id", "473"), ("id", "479")):
             with patch.dict(berry, {key:value}):
                 self.assertIsNone(self.extra())
         self.worker["blockedSeeds"] = ["481"]
-        self.assertIsNone(self.extra())
+        self.assertEqual(self.extra()["stamp"],"plain")
         self.worker["blockedSeeds"] = []
-        self.worker["seeds"].insert(0, dict(self.stock, id="499", name="BLUEBERRY SEEDS"))
-        self.assertIsNone(self.extra())
+        self.worker["seeds"].insert(0, dict(self.stock,id="499",name="BLUEBERRY SEEDS",slot=4,stamp="other"))
+        self.assertEqual(self.extra()["stamp"],"plain")
         self.worker["seeds"].pop(0)
         self.farm["catalog"].append(dict(berry))
         self.assertIsNone(self.extra())
@@ -308,25 +312,6 @@ class Growing(TestCase):
         self.farm["empty"].clear()
         self.assertEqual(self.extra()["action"], "till")
 
-    def test_native_hoe_sends_exactly_one_cell_and_validates_receipt(self):
-        task = dict(action="till", owner="p2",tile=[4,13])
-        with patch.dict(g.crew.PLOTS, {"p2":(3,10,6,15)}), patch.object(g.crew, "call") as call:
-            for bad in (dict(task,owner="p1"), dict(task,tile=[2,12]), dict(task,tile=[4,13,5]),
-                        dict(task,action="buy"), dict(task,tile=[True,13])):
-                self.assertEqual(g.till("p2",bad,{}), "blocked")
-            call.assert_not_called()
-            call.return_value = ("(4,13) tilled",True)
-            self.assertEqual(g.till("p2",task,{}), "done")
-            call.assert_called_once()
-            self.assertEqual(call.call_args.args, ("p2","use_tool"))
-            args = call.call_args.kwargs
-            self.assertEqual((args["tool"],args["tiles"],args["max_hits"]), ("Hoe",[[4,13]],1))
-            for bad in ("(4,13) already tilled", "(4,12) tilled", "(4,13) could not till", "(4,13) tilled?"):
-                call.return_value = (bad,True)
-                self.assertNotEqual(g.till("p2",task,{}), "done")
-            call.return_value = ("Interrupted: your use_tool was stopped at Farm (4,12) before it finished, because P4 came into view.",True)
-            self.assertEqual(g.till("p2",task,{}), "sighting")
-
     def test_seed_and_plot_and_season(self):
         self.worker["seeds"] = [self.stock]
         self.assertEqual(self.extra()["action"], "sow")
@@ -345,8 +330,8 @@ class Growing(TestCase):
     def test_cannot_spend_or_sow_other_stack(self):
         self.worker["seeds"] = [dict(self.stock, quality=2), self.stock]
         self.assertIsNone(self.extra())
-        self.worker["seeds"] = [dict(self.stock, name="Rare Seed")]
-        self.assertIsNone(self.extra())
+        self.worker["seeds"] = [dict(self.stock, name="别的语言")]
+        self.assertEqual(self.extra()["slot"],3)
         self.worker["seeds"] = [self.stock]
         self.cfg["sow"] = False
         self.assertIsNone(self.extra())
@@ -379,26 +364,11 @@ class Growing(TestCase):
         self.cfg["refill"] = False
         self.assertIsNone(self.extra())
 
-    def test_shop_rejects_prices_trades_and_duplicate_titles(self):
-        t = self.extra()
-        header = "Shop SeedShop — you have 400g\n"
-        row = "  Parsnip Seeds: 20g\n"
-        self.assertTrue(g.matches(t, header + row + "  Kale Seeds: 70g"))
-        for other in (
-            "Shop JojaMart — you have 400g\n" + row,
-            header + row + row,
-            header + row.lower() + row,
-            header + row.replace("20g", "21g"),
-            header + row.strip() + " + 1x Coal",
-            header + "  Rare Seed: 20g",
-        ):
-            self.assertFalse(g.matches(t, other))
-
     def test_blocked_before_buying_and_foreign_crop(self):
         self.worker["blockedSeeds"] = ["472"]
         self.assertIsNone(self.extra())
         self.worker["seeds"] = [self.stock]
-        self.assertIsNone(self.extra())
+        self.assertEqual(self.extra()["action"],"sow")
         self.worker["blockedSeeds"] = []
         self.farm["empty"] = [dict(x=7, y=12, wet=True)]
         self.assertIsNone(self.extra())
@@ -422,64 +392,275 @@ class Growing(TestCase):
             self.assertIsNone(self.extra())
             self.worker["seeds"] = []
 
-    def test_counter_and_price_are_mandatory(self):
+    def test_ordinary_seed_is_bound_to_one_slot_stamp_and_count(self):
+        self.farm["seed"]["name"] = "防风草种子"
+        self.worker["seeds"] = [dict(self.stock,id="499",slot=1,stamp="other"),
+                                dict(self.stock,name="タネ",slot=6,stamp="picked",stack=3), self.stock]
         task = self.extra()
+        self.assertEqual((task["id"],task["slot"],task["stamp"],task["stock"]),("472",6,"picked",3))
+        self.worker["seeds"][1]["stamp"] = "replaced"
+        self.assertNotEqual(self.extra(),task)
+        self.worker["seeds"] = [self.stock]
+        for key,bad in (("slot",True),("slot",-1),("stamp",""),("stamp",None),("quality",2),
+                        ("stack",False),("stack",0)):
+            with self.subTest(key=key),patch.dict(self.stock,{key:bad}):
+                self.assertIsNone(self.extra())
 
-        def run(counter=True, price=20, before=400, reply=None):
-            self.trace = []
-            self.checked = []
+    def test_no_fallback_to_an_unknown_water_source(self):
+        self.worker.update(refill=None,water=0,x=None)
+        self.assertIsNone(self.extra())
 
-            def call(seat, op, **args):
-                self.assertEqual(seat, "p2")
-                self.trace.append(op)
-                if op == "travel_to":
-                    return "Arrived in " + args["location"] + " at (6,29).", True
-                if op == "look":
-                    return "  A Buy General x2: (5,18) (4,18)" if counter else "Something else", True
-                if op == "interact":
-                    return "Interacted with (4,18).", True
-                if op == "shop_list":
-                    return f"Shop SeedShop — you have 400g\n  Parsnip Seeds: {price}g\n", True
-                if op == "close_menu":
-                    return "Menu closed.", True
-                if op == "buy":
-                    self.assertEqual((args["item"], args["quantity"]), ("Parsnip Seeds", 3))
-                    return reply or "Bought 3x Parsnip Seeds for 60g. Money left 340g.", True
-                self.assertEqual(op, "think")
-                return "ok", True
 
-            def check(menu, **kw):
-                self.checked.append((menu, kw))
-                if kw.get("buying"):
-                    return before
+class Purchase(TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(tempfile, "tempdir", str(root)))
+        self.enterContext(patch.multiple(gateway.crew, SAVE="farm", HOST="host", STOP=root/"stop",
+                                         SEATS={"p2":"甲","p3":"乙"},PLOTS={"p2":(3,10,6,15)}))
+        self.enterContext(patch("http.client.HTTPConnection.request",side_effect=AssertionError("禁用旧服务")))
+        now = int(time.time()*1000)
+        self.team = {"p2":0,"p3":3}
+        self.plan = dict(id="a"*32,day=0,days=28,gold=100,visits=0,gifts=0)
+        self.task = dict(action="buy",owner="p2",id="472",name="防风草种子",qty=3,price=20,remaining=80,tile=None)
+        self.shop = dict(counters=[dict(tile=[9,8],stand=[9,9])],offers=None,money=400,limit=100,separate=False)
+        self.offers = [dict(id="472",price=20,stock=30)]
+        grants = {op:"b"*32 for op in ("travel","seed_quote","buy","till")}
+        self.row = dict(name="甲",farmer="-9070000000000000300",screen=1,day=0,manual=0,phase="ready",
+                        map="Farm",tile=[4,12],sample=50,updated=now,options=dict(shop=self.shop),
+                        plot=[3,10,6,15],sleep="awake",menu=None,dialogue=False,active=None,receipts=[],
+                        nextSeq=3,capabilities=list(grants),grants=grants,space=12,items=[])
+        self.native = dict(v=1,seq=8,seats=dict(p2=self.row),farmUpdated=now,
+                           night=dict(day=0,due=False,changingDay=False,readyCheck=False))
+        self.farm = dict(day=1,season="spring",seed=dict(id="472",name="防风草种子",price=20,days=4))
+        self.frame = dict(save="farm",time=930,paused=False,
+                          control=dict(day=0,session="c"*32,players=dict(p1=dict(name="host",focused=True)),
+                                       native=self.native),
+                          routine=dict(id="r",manual=self.team.copy(),farm=self.farm))
+        self.logs, self.jobs, self.checks = [], [], []
+        self.stop = Event()
+        self.after = lambda job,receipt:None
+        self.approved = True
+        self.send = gateway._send
+        self.enterContext(patch.object(gateway,"_send",side_effect=self.post))
 
-            with patch.object(g.crew, "call", side_effect=call):
-                return g.purchase("p2", task, {}, check, lambda t: None)
+    def post(self, message):
+        self.send(message)
+        path = gateway._slot(message)
+        job = json.loads(path.read_text("utf8"))
+        path.unlink()
+        self.jobs.append(job)
+        self.assertEqual(job["team"], self.team)
+        self.assertEqual(job["seat"],"p2")
+        op, args = job["op"], job["args"]
+        tile, target = args["tile"], args["map"]
+        sample = self.row["sample"]
+        self.native["seq"] += 1
+        self.row.update(nextSeq=job["seq"]+1,sample=sample+2)
+        facts = dict(beforeSample=sample,afterSample=sample+2,map=target,tile=tile,
+                     attempted=True,actorConfirmed=True)
+        if op == "travel":
+            self.assertIn((target,tile), (("SeedShop",[9,9]),("Farm",[4,12])))
+            self.row.update(map=target,tile=tile.copy())
+            facts["ready"] = True
+        elif op == "seed_quote":
+            self.assertEqual((target,tile),("SeedShop",[9,8]))
+            self.assertNotIn("data",args)
+            facts.update(offers=self.offers,money=self.shop["money"],limit=self.shop["limit"],
+                         separate=self.shop["separate"],menuClosed=True)
+        elif op == "buy":
+            self.assertEqual((target,tile),("SeedShop",[9,8]))
+            self.assertEqual(job["plan"],self.plan)
+            data = args["data"]
+            self.assertEqual(data,dict(id=self.task["id"],quantity=self.task["qty"],price=self.task["price"],
+                                       stock=self.offers[0]["stock"],money=self.shop["money"],
+                                       remaining=self.task["remaining"],separate=self.shop["separate"]))
+            n = data["quantity"]
+            cost = n*data["price"]
+            self.shop["money"] -= cost
+            self.row.update(space=11,items=[dict(id="(O)"+data["id"],count=n,slot=4,stamp="fresh",safe=True,quality=0)])
+            facts.update(order=data,moneyBefore=data["money"],moneyAfter=self.shop["money"],
+                         bagBefore=0,bagAfter=n,stockBefore=data["stock"],
+                         stockAfter=data["stock"] if data["stock"]==2147483647 else data["stock"]-n,
+                         stamp="fresh",slot=4,remaining=data["remaining"]-cost,menuClosed=True)
+        else:
+            self.fail(op)
+        receipt = dict(job,status="completed",outcome="done",reason="语言无关的回执",done=[],skipped=[],
+                       remaining=[],unknown=[],evidence=facts)
+        self.row.update(receipts=[receipt])
+        self.after(job,receipt)
 
-        self.assertEqual(run(), "done")
-        self.assertEqual(self.trace.count("buy"), 1)
-        self.assertIn(("ShopMenu", {"balance": 340}), self.checked)
-        self.assertEqual(run(counter=False), "blocked")
-        self.assertNotIn("interact", self.trace)
-        self.assertNotIn("close_menu", self.trace)
-        self.assertEqual(run(price=21), "blocked")
-        self.assertNotIn("buy", self.trace)
-        self.assertEqual(run(before=None), "blocked")
-        self.assertNotIn("buy", self.trace)
+    def execute(self):
+        def recheck(frame):
+            self.checks.append((frame["control"]["native"]["seats"]["p2"]["map"],len(self.jobs)))
+            return self.approved
+        return g.purchase("p2",self.task,team=self.team,plan=self.plan,authorize=lambda:deepcopy(self.frame),
+                          recheck=recheck,stop=self.stop,report=self.logs.append)
+
+    def ops(self):
+        return [job["op"] for job in self.jobs]
+
+    def test_cross_map_quote_charge_one_purchase_and_return(self):
+        self.assertEqual(self.execute(),"done")
+        self.assertEqual(self.ops(),["travel","seed_quote","buy","travel"])
+        self.assertIn(("SeedShop",2),self.checks)
+        self.assertEqual(self.shop["money"],340)
+        self.assertEqual(self.row["map"],"Farm")
+        self.assertEqual(self.plan["gold"],100)
+        self.assertIn("60", "".join(self.logs))
+
+    def test_separate_wallet_infinite_stock_and_full_round_last_day(self):
+        self.offers[0]["stock"] = 2147483647
+        self.shop["separate"] = True
+        self.native["night"]["day"] = self.frame["control"]["day"] = self.row["day"] = 27
+        self.assertEqual(self.execute(),"done")
+        self.assertEqual(self.ops().count("buy"),1)
+
+    def test_no_orders_when_counter_budget_capacity_or_seed_are_invalid(self):
+        for data,change in ((self.shop,dict(counters=[])),(self.shop,dict(counters=[dict(tile=[9,8],stand=[8,7])])),
+                            (self.shop,dict(counters=[None])),(self.plan,dict(days=29)),(self.plan,dict(day=False)),
+                            (self.shop,dict(limit=59)),(self.shop,dict(money=59)),(self.row,dict(space=0)),
+                            (self.task,dict(remaining=59)),(self.task,dict(remaining=101)),(self.task,dict(qty=True)),
+                            (self.task,dict(owner="p3")),(self.task,dict(id="499")),(self.frame,dict(time=1400)),
+                            (self.row,dict(items=[dict(id="(O)472",quality=2,safe=False)]))):
+            with self.subTest(change=change),patch.dict(data,change):
+                self.assertEqual(self.execute(),"blocked")
+                self.assertFalse(self.jobs)
+
+    def test_wrong_price_stock_or_identity_returns_without_purchase(self):
+        for change in (dict(price=21),dict(stock=2),dict(id="499")):
+            with self.subTest(change=change),patch.dict(self.offers[0],change):
+                self.jobs.clear()
+                self.assertEqual(self.execute(),"blocked")
+                self.assertEqual(self.ops(),["travel","seed_quote","travel"])
+        self.approved = False
+        self.jobs.clear()
+        self.assertEqual(self.execute(),"blocked")
+        self.assertNotIn("buy",self.ops())
+
+    def test_duplicate_offers_or_incomplete_quote_cannot_be_used(self):
+        self.offers *= 2
         with self.assertRaises(RuntimeError):
-            run(reply="Unknown")
-        self.assertEqual(self.trace.count("buy"), 1)
-        self.assertNotIn("close_menu", self.trace)
+            self.execute()
+        self.assertNotIn("buy",self.ops())
 
-    def test_interrupted_before_leaving_farm_only(self):
-        task = self.extra()
-        for location in ("Farm", "Town"):
-            message = f"Interrupted: your travel_to was stopped at {location} (21,11) before it finished, because P4 came into view."
-            with patch.object(g.crew, "call", return_value=(message, True)) as call:
-                if location == "Farm":
-                    self.assertEqual(g.purchase("p2", task, {}, None, lambda t: None), "sighting")
-                else:
-                    with self.assertRaises(RuntimeError):
-                        g.purchase("p2", task, {}, None, lambda t: None)
-                call.assert_called_once()
-                self.assertEqual(call.call_args.kwargs["location"], "SeedShop")
+    def test_sunflower_requires_actual_pierre_quote(self):
+        self.task.update(id="431",price=200,qty=1,remaining=400)
+        self.farm.update(day=2,season="summer",catalog=[dict(id="431",name="向日葵",days=8,price=40,
+                                                          regrow=0,qty=1,value=80)])
+        self.plan["gold"] = self.shop["limit"] = 400
+        self.offers[0].update(id="431",price=40)
+        self.assertEqual(self.execute(),"blocked")
+        self.assertNotIn("buy",self.ops())
+        self.offers[0]["price"] = 200
+        self.assertEqual(self.execute(),"done")
+        self.assertEqual(self.ops().count("buy"),1)
+
+    def test_no_purchase_if_team_ownership_expired_or_menu_changed(self):
+        def takeover(job,receipt):
+            if job["op"] == "seed_quote":
+                self.frame["routine"]["manual"]["p3"] = 4
+        self.after = takeover
+        with self.assertRaises(RuntimeError):
+            self.execute()
+        self.assertNotIn("buy",self.ops())
+
+    def test_player_menu_after_quote_stays_open(self):
+        def opened(job,receipt):
+            if job["op"] == "seed_quote":
+                self.row.update(menu="ShopMenu")
+        self.after = opened
+        with self.assertRaises(RuntimeError):
+            self.execute()
+        self.assertEqual(self.ops(),["travel","seed_quote"])
+
+    def test_stop_targets_only_the_pending_quote(self):
+        cancelled = []
+
+        def post(message):
+            if message["kind"] == "cancel":
+                self.send(message)
+                gateway._slot(message).unlink()
+                cancelled.append(message["target"])
+                active = self.row["active"]
+                self.row.update(phase="ready",active=None,receipts=[dict(active,status="cancelled")])
+                return
+            self.post(message)
+            if message["op"] == "seed_quote":
+                self.row.update(phase="busy",active=dict(message,status="running"),receipts=[])
+                self.stop.set()
+
+        with patch.object(gateway,"_send",side_effect=post),self.assertRaises(RuntimeError):
+            self.execute()
+        self.assertEqual(self.ops(),["travel","seed_quote"])
+        self.assertEqual(cancelled,[self.jobs[-1]["request"]])
+
+    def test_changes_after_quote_cannot_be_spent(self):
+        def wallet(job,receipt):
+            if job["op"] == "seed_quote":
+                self.shop.update(money=500)
+        self.after = wallet
+        self.assertEqual(self.execute(),"blocked")
+        self.assertNotIn("buy",self.ops())
+
+    def test_unknown_purchase_prevents_second_charge_and_return(self):
+        def changed(job,receipt):
+            if job["op"] == "buy":
+                receipt["evidence"]["stockAfter"] += 1
+        self.after = changed
+        with self.assertRaises(RuntimeError):
+            self.execute()
+        self.assertEqual(self.ops(),["travel","seed_quote","buy"])
+
+    def test_replaced_stack_or_missing_wallet_delta_is_unsettled(self):
+        def changed(job,receipt):
+            if job["op"] == "buy":
+                self.row["items"][0]["stamp"]="different"
+        self.after = changed
+        with self.assertRaises(RuntimeError):
+            self.execute()
+        self.assertEqual(self.ops().count("buy"),1)
+
+    def test_missing_bag_after_charge_stops_the_round(self):
+        def changed(job,receipt):
+            if job["op"] == "buy":
+                self.row.pop("items")
+        self.after = changed
+        with self.assertRaises(RuntimeError):
+            self.execute()
+        self.assertEqual(self.ops(),["travel","seed_quote","buy"])
+
+    def test_failed_return_raises_after_charge(self):
+        def changed(job,receipt):
+            if job["args"]["map"] == "Farm":
+                receipt.update(status="blocked")
+        self.after = changed
+        with self.assertRaises(RuntimeError):
+            self.execute()
+        self.assertEqual(self.ops(),["travel","seed_quote","buy","travel"])
+
+    def test_wrong_approach_cannot_open_shop(self):
+        def misplaced(job,receipt):
+            if job["op"] == "travel":
+                self.row.update(tile=[10,9])
+        self.after = misplaced
+        with self.assertRaises(RuntimeError):
+            self.execute()
+        self.assertEqual(self.ops(),["travel"])
+
+    def test_single_tile_hoe_rejects_wrong_plot_and_unproven_effect(self):
+        client = gateway.Gateway(lambda:deepcopy(self.frame))
+        data = dict(slot=1,stamp="hoe")
+        for tile in ([2,12],[4,13,5],[True,13]):
+            with self.assertRaises(ValueError):
+                client.submit("p2","till",tile,team=self.team,data=data)
+        self.assertFalse(self.jobs)
+        with patch.object(gateway,"_send") as sent:
+            job = client.submit("p2","till",[4,13],team=self.team,data=data)
+            sent.assert_called_once_with(job)
+        facts = dict(map="Farm",tile=[4,13],slot=1,stamp="hoe",actorConfirmed=True,beforeSample=4,afterSample=5,
+                     attempted=True,tilledBefore=False,tilledAfter=True,hoedDelta=1)
+        receipt = dict(job,status="completed",outcome="done",done=[[4,13]],skipped=[],unknown=[],remaining=[],evidence=facts)
+        self.assertEqual(classify(job,receipt)["done"],[[4,13]])
+        for change in (dict(tile=[4,12]),dict(tilledBefore=True),dict(stamp="swapped"),dict(hoedDelta=0)):
+            with patch.dict(facts,change):
+                self.assertNotEqual(classify(job,receipt)["status"],"completed")

@@ -1,18 +1,18 @@
 """Control the configured local farmhands in one save."""
 from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
-from http.client import HTTPConnection
 import json
+import math
 import msvcrt
 import os
 from pathlib import Path
 import subprocess
 import tempfile
-from threading import Lock
+from threading import Lock, Thread
 import time
 
-from farm_models import decide, MODELS
+from farm_models import _decode, decide, MODELS
 from farm_seats import SEATS, PLOTS
 
 ROOT = Path(__file__).resolve().parent
@@ -26,10 +26,15 @@ DESTINATIONS = {"Home", "Farm", "FarmHouse", "Town", "Forest", "Beach", "BusStop
                 "Mine", "Saloon", "SeedShop", "Blacksmith", "AnimalShop", "FishShop", "ScienceHouse",
                 "Hospital", "CommunityCenter", "ArchaeologyHouse", "ManorHouse"}
 SAFE_MENUS = {"ShopMenu", "GameMenu"}
-REASONS = {"walk_to": "Get to the next spot", "travel_to": "Head to my destination",
-           "talk_to": "Get to know a neighbor", "clear_area": "Gather supplies and clear weeds",
-           "till_area": "Prepare my patch", "plant": "Sow my seeds", "use_tool": "Water my patch",
-           "harvest": "Collect what is ready", "fish": "Try fishing", "rest": "Recover energy"}
+FREE_POLL = .2
+FREE_COOLDOWN = (10, 4)
+_ARGUMENTS = {
+    **{name: set() for name in FREE | {"close_menu"}},
+    "walk_to": {"x", "y"}, "travel_to": {"location"}, "talk_to": {"name"}, "emote": {"name"},
+    "clear_area": {"x", "y", "w", "h"}, "till_area": {"x", "y", "w", "h"},
+    "plant": {"area", "item"}, "use_tool": {"tool", "tiles"}, "harvest": {"tiles"},
+    "look": {"radius"}, "fish": {"tries"}, "rest": {"minutes"},
+}
 
 
 # Windows 下多个分屏同时追加可能覆盖同一行。锁只覆盖本进程写日志，不阻塞游戏动作。
@@ -39,20 +44,6 @@ _LOG_LOCK = Lock()
 def log(seat, line):
     with _LOG_LOCK, (ROOT / "crew.log").open("a", encoding="utf8") as out:
         print(time.strftime("%Y-%m-%d %H:%M:%S"), seat, line, file=out)
-
-
-def request(path, data=None, timeout=4):
-    conn = HTTPConnection("localhost", 8770, timeout=timeout)
-    try:
-        conn.request("GET" if data is None else "POST", path,
-                     None if data is None else json.dumps(data).encode(),
-                     {"Content-Type": "application/json"})
-        res = conn.getresponse()
-        if res.status != 200:
-            raise ConnectionError(res.status)
-        return json.loads(res.read().decode("utf-8-sig"))
-    finally:
-        conn.close()
 
 
 @contextmanager
@@ -69,52 +60,6 @@ def control_lock():
         yield
 
 
-def list_tools(seat):
-    if seat not in SEATS:
-        raise ValueError("Invalid seat")
-    response = request("/mcp/" + seat, {"jsonrpc": "2.0", "method": "tools/list", "id": 1})
-    if "error" in response:
-        raise RuntimeError("无法读取该席位的工具清单")
-    return {item["name"]: item["inputSchema"] for item in response["result"]["tools"]}
-
-
-def supports(catalog, name, args):
-    schema = catalog.get(name, {})
-    props = schema.get("properties", {})
-    if schema.get("type") != "object" or set(schema.get("required", ())) - args.keys():
-        return False
-
-    def matches(rule, value):
-        kind = {"string": str, "integer": int, "array": list, "boolean": bool}.get(rule.get("type"))
-        if type(value) is not kind or ("enum" in rule and value not in rule["enum"]):
-            return False
-        if kind is list:
-            return (rule.get("minItems", 0) <= len(value) <= rule.get("maxItems", len(value))
-                    and all(matches(rule.get("items", {}), item) for item in value))
-        return True
-
-    return all(matches(props.get(key, {}), value) for key, value in args.items())
-
-
-# tool 为仅限位置参数。use_tool 还会通过 MCP 传入同名字段 tool。
-def call(seat, tool, /, *, catalog=None, **args):
-    if seat not in SEATS:
-        raise ValueError("Invalid seat")
-    if catalog is not None and not supports(catalog, tool, args):
-        raise ValueError(f"{seat} 不支持 {tool} 或参数不匹配")
-    res = request("/mcp/" + seat, {"jsonrpc": "2.0", "method": "tools/call", "id": 1,
-                  "params": {"name": tool, "arguments": args}}, 900 if tool == "go_to_bed" else 100)
-    if "error" in res:
-        raise RuntimeError("MCP failed " + tool)
-    result = res["result"]
-    text = "\n".join(row.get("text", "") for row in result["content"])
-    ok = not result.get("isError") and not text.startswith("[")
-    if tool not in {"look", "inventory", "status"}:
-        log(seat, tool + (" ok" if ok else " failed") +
-            ("" if tool in {"say", "journal", "talk_to", "respond"} else " " + text.split("\n")[0][:105]))
-    return text, ok
-
-
 def menu_block(menu):
     if not menu or menu in SAFE_MENUS:
         return None
@@ -123,29 +68,51 @@ def menu_block(menu):
     return f"{menu} {reason}，请玩家处理"
 
 
+def _check_tiles(owner, tiles):
+    if owner not in SEATS or not isinstance(tiles, list) or not 1 <= len(tiles) <= 8:
+        raise ValueError("请选择已配置助手责任田内的一至八格")
+    left, top, right, bottom = PLOTS[owner]
+    for p in tiles:
+        if (not isinstance(p, list) or len(p) != 2 or any(type(n) is not int for n in p)
+                or not left <= p[0] <= right or not top <= p[1] <= bottom):
+            raise ValueError("目标格不在责任田内")
+    if len(set(map(tuple, tiles))) != len(tiles):
+        raise ValueError("同一格不能重复派工")
+
+
 def validate(seat, move, here, menu=None):
     if seat not in SEATS:
         raise ValueError("Invalid seat")
-    name = move["tool"]
-    a = json.loads(move["args"])
-    if not isinstance(a, dict):
-        raise ValueError("Bad args")
+    if (not isinstance(move, dict) or move.keys() != {"tool", "args"}
+            or not isinstance(move["args"], str) or not isinstance(move["tool"], str)):
+        raise ValueError("动作格式不符")
+    return validate_args(seat, move["tool"], _decode(move["args"]), here, menu)
+
+
+def validate_args(seat, name, a, here, menu=None):
+    if (seat not in SEATS or not isinstance(name, str) or name not in _ARGUMENTS or not isinstance(a, dict)
+            or a.keys() != _ARGUMENTS[name] and not (not a and name in ("look", "fish", "rest"))):
+        raise ValueError("动作参数不符")
+    for field in ("item", "name", "location"):
+        if field in a:
+            text = a[field]
+            limit = 22 if name == "emote" else 36 if name == "talk_to" else 64
+            if (not isinstance(text, str) or not text or text != text.strip() or not text.isprintable()
+                    or len(text) > limit or text.startswith("/")):
+                raise ValueError("目标名称无效")
     if name == "close_menu":
         if menu not in SAFE_MENUS or a:
             raise ValueError(menu_block(menu) or "没有可安全退出的菜单")
         return name, {}
     if menu:
         raise ValueError(menu_block(menu) or "请先退出当前菜单")
-    if name in FREE:
-        if a:
-            raise ValueError("Read-only tool takes no arguments")
-        return name, {}
+    if name in FREE or name == "emote":
+        return name, a
     if name == "look":
-        return name, {"radius": max(5, min(12, int(a.get("radius", 8))))}
-    if name == "emote":
-        return name, {"name": str(a["name"])[:22]}
-    if name not in REASONS:
-        raise ValueError("Unknown move")
+        radius = a.get("radius", 4)
+        if type(radius) is not int or not 1 <= radius <= 12:
+            raise ValueError("视野范围无效")
+        return name, {"radius": min(4, radius)}
     lo, top, hi, bottom = PLOTS[seat]
 
     def point(x, y):
@@ -155,6 +122,8 @@ def validate(seat, move, here, menu=None):
         return point(x, y) and lo <= x <= hi and top <= y <= bottom
 
     if name in {"clear_area", "plant", "till_area"}:
+        if name == "plant" and (not isinstance(a["area"], list) or len(a["area"]) != 4):
+            raise ValueError("播种范围无效")
         x, y, w, h = a["area"] if name == "plant" else (a["x"], a["y"], a["w"], a["h"])
         if not (here == "Farm" and inside(x, y) and point(w, h) and 1 <= w*h <= 25
                 and inside(x+w-1, y+h-1)):
@@ -162,10 +131,9 @@ def validate(seat, move, here, menu=None):
         args = dict(item=str(a["item"])[:64], area=[x, y, w, h]) if name == "plant" else dict(x=x, y=y, w=w, h=h)
     elif name in ("harvest", "use_tool"):
         tiles = a["tiles"]
-        if (here != "Farm" or not isinstance(tiles, list) or not 1 <= len(tiles) <= 8
-                or not all(isinstance(p, list) and len(p) == 2 and inside(*p) for p in tiles)
-                or len(set(map(tuple, tiles))) != len(tiles)):
+        if here != "Farm":
             raise ValueError("Bad tiles")
+        _check_tiles(seat, tiles)
         args = dict(tiles=tiles)
         if name == "use_tool":
             if a.get("tool") != "Watering Can":
@@ -177,242 +145,379 @@ def validate(seat, move, here, menu=None):
         args = dict(location=a["location"])
     elif name == "talk_to" and "gift_item" not in a:
         args = dict(name=str(a["name"])[:36])
-    elif name == "fish":
+    elif name == "fish" and type(a.get("tries", 1)) is int and a.get("tries", 1) == 1:
         args = dict(tries=1)
-    elif name == "rest":
+    elif name == "rest" and type(a.get("minutes", 30)) is int and a.get("minutes", 30) == 30:
         args = dict(minutes=30)
     else:
         raise ValueError("Invalid game targets")
-    return name, dict(reason=REASONS[name], **args)
+    return name, args
 
 
-def _players(state):
-    # 新分屏建角时，StardewMCP 会先报 active，随后才填入角色名。
-    return {p["id"]: p["state"] for p in state.get("players") or ()
-            if p["active"] and (p.get("state") or {}).get("name")}
+def tile_needs(view, action):
+    # FarmRoutine 会过滤不符合条件的地块，缺失的坐标不能当作空地或已湿。
+    updated, farm = view.get("farmUpdated"), view.get("farm") or {}
+    need = {}
+    if type(updated) is int and 0 <= int(time.time()*1000) - updated <= 3000:
+        need = {(c["x"], c["y"]): c.get(action) for c in farm.get("crops", [])}
+        for cell in farm.get("settled", []):
+            need[tuple(cell)] = False
+        for cell in farm.get("empty", []):
+            need[cell["x"], cell["y"]] = False
+    return need
 
 
-def online(state):
-    active = _players(state)
-    return [s for s in SEATS if s in active]
+def _unattempted(result, tiles, view):
+    need = tile_needs(view, result["action"])
+    for tile in tiles:
+        flag = need.get(tuple(tile))
+        group = "remaining" if flag is True else "skipped" if flag is False else "unknown"
+        result[group].append(tile)
 
 
-def check(seat=None, *, wait=True):
-    """监听器只等任一助手，定向动作只等指定助手。在线者仍逐一核对角色。"""
-    if seat is not None and seat not in SEATS:
-        raise ValueError("Invalid seat")
-    while not STOP.exists():
-        s = request("/api/state")
-        if STOP.exists() or s.get("stopNow") or s.get("saveFolder") not in (None, "", SAVE):
-            raise SystemExit
-        players = _players(s)
-        target = seat or next((k for k in SEATS if k in players), None)
-        if not s.get("ready") or s["paused"] or s["frozen"] or "p1" not in players or target not in players:
-            if not wait:
-                raise RuntimeError("游戏未就绪、已暂停或席位不齐")
-            time.sleep(1)
-            continue
-        if not SAVE or not HOST or s.get("saveFolder") != SAVE or players["p1"].get("name") != HOST:
-            raise SystemExit
-        if any(players[k].get("name") != v or v == HOST for k, v in SEATS.items() if k in players):
-            raise SystemExit
-        return s, players["p1"], players[target]
-    raise SystemExit
+def work_tiles(seat, action, tiles, *, day=None, handoff=None, authorized=None, team=None, stop=None, expected=None):
+    """调用方持有 crew.lock。day 是 control.day 的零基日期，逐格读取本席的新授权。"""
+    from farm_gateway import Gateway
 
+    if seat not in SEATS or action not in ("water", "harvest"):
+        raise ValueError("无效的助手或田间动作")
+    owner = seat if handoff is None else handoff["seat"]
+    _check_tiles(owner, tiles)
+    if handoff is not None and (
+        day is None or owner == seat or action != handoff["action"] or tiles != handoff["remaining"]
+        or any(t in handoff.get(k, ()) for t in tiles for k in ("done", "skipped", "unknown"))
+    ):
+        raise ValueError("接力仅限原任务确认未完成的格子")
 
-def work_tiles(seat, action, tiles, *, catalog=None, day=None, handoff=None, authorized=None):
-    """调用方持有 crew.lock。只交接确定没做的格，回执不明的格单列。"""
-    name = {"water": "use_tool", "harvest": "harvest"}[action]
-    payload = {"tiles": tiles}
-    if action == "water":
-        payload["tool"] = "Watering Can"
-    if seat not in SEATS:
-        raise ValueError("Invalid seat")
-    # 只有显式接力传入原席，按原席的责任田核验余格。调用仍走接力者自己的分屏。
-    owner = seat
-    if handoff is not None:
-        owner = handoff["seat"]
-        if (day is None or owner == seat or action != handoff["action"] or tiles != handoff["remaining"]
-                or any(t in handoff["done"] or t in handoff["unknown"] for t in tiles)):
-            raise ValueError("接力仅限原任务确认未完成的格子")
-    _, args = validate(owner, {"tool": name, "args": json.dumps(payload)}, "Farm")
-    tiles = args["tiles"]
-    result = dict(seat=seat, action=action, done=[], remaining=list(tiles), unknown=[], reason="")
-    for x, y in tiles:
+    client = Gateway()
+    result = dict(seat=seat, action=action, requests=[], done=[], skipped=[], remaining=[], unknown=[],
+                  status="completed", reason="")
+    prior = {tuple(item["tile"]): item["request"] for item in (handoff or {}).get("attempted", [])}
+    result["attempted"] = list((handoff or {}).get("attempted", []))
+    first = None
+
+    def current():
+        view = client.view(seat)
+        if (day is not None and (type(day) is not int or day != view["day"])) or view["map"] != "Farm":
+            raise RuntimeError("日期或地图不符")
+        if first and any(view[k] != first[k] for k in ("session", "day", "farmer", "screen", "routine", "manual")):
+            raise RuntimeError("本批任务的会话、日期、席位或授权已变化")
+        if team is not None and any(view["teamManual"].get(s, 0) != m for s, m in team.items()):
+            raise RuntimeError("队友已接管，本批任务停止")
+        if view["paused"] is not False or view["seatConflict"] or STOP.exists():
+            raise RuntimeError("已停止、暂停或席位不匹配")
+        if type(view["time"]) is not int or view["time"] >= 2200 or view["hostMenu"] == "ReadyCheckDialog":
+            raise RuntimeError("已到收工时间或游戏时刻未知")
+        if view.get("menu") or view.get("dialogue"):
+            raise RuntimeError(menu_block(view.get("menu")) or "请先处理当前菜单或对话")
+        return view
+
+    for index, tile in enumerate(tiles):
         try:
-            if catalog is None:
-                catalog = list_tools(seat)
-            args["tiles"] = [[x, y]]
-            if not supports(catalog, name, args):
-                result["reason"] = "工具不存在或参数不匹配"
-                break
-            state, host, me = check(seat, wait=False)
-            if day is None:
-                day = state["day"]
-            if day != state["day"] or me["location"] != "Farm":
-                result["reason"] = "日期或地图不符"
-                break
-            if int(state["time"].split(":")[0]) >= 22 or host.get("menu") == "ReadyCheckDialog":
-                result["reason"] = "已到收工时间"
-                break
-            if me.get("menu") or me.get("dialogue"):
-                result["reason"] = menu_block(me.get("menu")) or "请先处理当前菜单或对话"
-                break
-            energy = me.get("energy")
-            if type(energy) not in (int, float) or energy <= 2:
-                result["reason"] = "体力不足或读数不可用"
+            view = current()
+            if first is None:
+                first = view
+                result["session"], result["routine"] = view["session"], view["routine"]
+            elif view["phase"] == "unavailable":
+                # 结单帧可能尚未重新发放授权。只等本席重新就绪，仍需逐项复核。
+                until = time.monotonic() + 3
+                while view["phase"] == "unavailable" and time.monotonic() < until:
+                    time.sleep(.1)
+                    view = current()
+            previous = None
+            result["farmUpdated"] = view.get("farmUpdated")
+            if handoff is not None:
+                if not team or seat not in team or owner not in team:
+                    _unattempted(result, tiles[index:], view)
+                    result.update(status="rejected", reason="未获得游戏端跨席接力授权")
+                    break
+                original = client.view(owner)
+                if "farmUpdated" in handoff and (type(original.get("farmUpdated")) is not int
+                        or type(handoff["farmUpdated"]) is not int or original["farmUpdated"] <= handoff["farmUpdated"]):
+                    raise RuntimeError("尚无新的责任田读数")
+                if (original["manual"] != team[owner] or original["seatConflict"] or
+                        any(original[k] != view[k] for k in ("session", "day", "routine")) or
+                        any(handoff.get(k) != view[k] for k in ("session", "routine"))):
+                    raise RuntimeError("原责任田的授权已变化")
+                _unattempted(result, [tile], original)
+                if tile not in result["remaining"]:
+                    if tile in result["unknown"]:
+                        result.update(status="unknown", reason="接力前未能确认田况")
+                    continue
+                result["remaining"].remove(tile)
+                # 已尝试过的格子必须使用前一单的编号。游戏端核对该格最后一单。
+                previous = prior.get(tuple(tile), original["grants"].get(action))
+                if not previous:
+                    raise RuntimeError("未取得原责任田的接力授权")
+            energy = view.get("energy")
+            if type(energy) not in (int, float) or not math.isfinite(energy) or energy <= 2:
+                _unattempted(result, tiles[index:], view)
+                result.update(status="blocked", reason="体力不足或读数不可用")
                 break
             if authorized is not None and authorized() is not True:
-                result["reason"] = "本格派工已撤销或田况有变化"
-                break
-        except SystemExit:
-            result["reason"] = "已停止或存档、角色不匹配"
+                raise RuntimeError("本格派工已撤销或田况有变化")
+            proof = expected if index == 0 and expected is not None else view
+            job = client.submit(seat, action, tile, expected=proof, team=team, owner=owner, previous=previous)
+            result["requests"].append(job["request"])
+            result["attempted"].append(dict(tile=tile, request=job["request"]))
+            row = client.wait(job, stop=stop)
+            plant = (row.get("evidence") or {}).get("plant")
+            if row.get("done")==[tile] and isinstance(plant,str):
+                result["attempted"][-1]["plant"] = plant
+        except (SystemExit, OSError, ValueError, KeyError, RuntimeError) as exc:
+            result["unknown"].extend(tiles[index:])
+            result.update(status="unknown", reason=str(exc) or "已停止或存档、角色不匹配")
             break
-        except (OSError, ValueError, KeyError, RuntimeError) as exc:
-            result["reason"] = str(exc)
+        for group in ("done", "skipped", "remaining", "unknown"):
+            result[group].extend(row[group])
+        if row["status"] != "completed":
+            result.update(status=row["status"], reason=row["reason"])
+            tail = tiles[index+1:]
+            if tail and row["status"] not in ("cancelled", "rejected"):
+                try:
+                    _unattempted(result, tail, current())
+                except (OSError, ValueError, KeyError, RuntimeError):
+                    result["unknown"].extend(tail)
+            else:
+                result["unknown"].extend(tail)
             break
-
-        try:
-            text, ok = call(seat, name, **args)
-        except (OSError, ValueError, KeyError, RuntimeError) as exc:
-            result["unknown"].append(result["remaining"].pop(0))
-            result["reason"] = str(exc)
-            break
-        # 0.8.0 单格回执。成功返回的文本也可能只是跳过或未采到。
-        prefix = f"({x},{y}) "
-        line = next((row[len(prefix):] for row in text.splitlines() if row.startswith(prefix)), "")
-        before, change, after = line.partition(" → now: ")
-        confirmed = (line.startswith("watered") and "nothing to water" not in line if action == "water"
-                     else change and before != "empty" and before != after and "Nothing was collected." not in text)
-        if ok and confirmed:
-            result["done"].append(result["remaining"].pop(0))
-            continue
-        if not (line.startswith("skipped:") or "nothing to water" in line or "Nothing was collected." in text
-                or text.startswith(("[low_energy]", "[menu_open]", "[too_late]", "[no_item]", "Stopped:"))):
-            result["unknown"].append(result["remaining"].pop(0))
-        result["reason"] = text[:240] or "没有收到可核对的逐格回执"
-        break
+    if len(result["skipped"]) == len(tiles):
+        result["message"] = "无需处理，完成 0 格"
     return result
 
 
-def bedtime(state, host):
-    return (state["time"] >= "22:10" or
-            (host.get("inBed") and (host.get("menu") or host.get("night") or state["time"] >= "09:00")))
+def _tickets(frame):
+    return (frame.get("help"), [(o.get("ticket"), o.get("receipt")) for o in frame.get("orders") or []])
 
 
-def sleep(seat, activity, *, catalog=None):
-    summary = ", ".join(activity) or "checked the time"
-    plot = PLOTS[seat]
-    call(seat, "journal", catalog=catalog, diary=f"I shared the farm with my friends. My activity today included {summary}. I am heading home for the night.",
-         lessons="Check the actual crops and my inventory before working. Keep our shared money for the host.",
-         plan=f"## Season\nTend the {plot} plot.\n## Today\nCheck my field, water crops, and help my friends.")
-    return call(seat, "go_to_bed", catalog=catalog, reason="Head to bed so everyone can save the day")[1]
+def _social(row):
+    return (row.get("options") or {}).get("social") or {}
 
 
-def play(seat):
-    day = asleep = after = 0
-    memory = ""
+def _ready(frame, row):
+    night = row.get("hostNight") or {}
+    host = frame["control"]["players"]["p1"]
+    panel = frame["control"]["players"].get(row["seat"]) or {}
+    return (not STOP.exists() and row["paused"] is False and not row["seatConflict"]
+            and panel.get("name") == row["name"] and panel.get("focused") is True
+            and panel.get("map") == row["map"] and panel.get("menu") == row.get("menu")
+            and not panel.get("minigame") and not panel.get("festival")
+            and row.get("phase") == "ready" and row.get("active") is None
+            and row.get("sleep") == "awake" and row.get("dialogue") is False
+            and type(row["time"]) is int and row["time"] < 2200
+            and night.get("day") == row["day"] and night.get("due") is False
+            and night.get("changingDay") is False and night.get("readyCheck") is False
+            and night.get("blocked") is False and host.get("focused") is True
+            and not menu_block(row.get("menu")) and (not row.get("menu") or _social(row).get("menuStamp")))
+
+
+def _scene(row):
+    return (row["session"], row["day"], row["routine"], row["farmer"], row["screen"], row["manual"])
+
+
+def activity_key(row):
+    return (_scene(row), row["map"], row["tile"], row["nextSeq"], row.get("menu"),
+            _social(row).get("menuStamp"))
+
+
+def _decision_key(frame, row):
+    return activity_key(row), _tickets(frame)
+
+
+def idle_options(frame, row):
+    """日程内只给出当前可选的一步，农活、跨图和消费仍由日程授权。"""
+    if not _ready(frame, row) or row.get("menu"):
+        return {}
+    grants = row["grants"]
+    choices = {}
+    if grants.get("say"):
+        choices["say"] = ("say", {})
+    if grants.get("emote"):
+        for name in _social(row).get("emotes") or ():
+            if isinstance(name, str) and name and len(name) <= 22 and name.isprintable():
+                choices["emote:"+name] = ("emote", {"name": name})
+    if row["map"] != "Farm":
+        return choices
+    if (grants.get("fish") and row.get("space", 0) > 0 and row.get("energy", 0) >= 8
+            and any(i.get("type") == "StardewValley.Tools.FishingRod" for i in row.get("items", ()))):
+        choices["fish"] = ("fish", {"tries": 1})
+    if grants.get("walk") and frame["routine"].get("paths"):
+        import farm_schedule
+        area = farm_schedule.region(frame, row)
+        occupied = {tuple(other["tile"]) for other in frame["control"]["native"]["seats"].values()
+                    if other.get("map") == "Farm" and other.get("tile")}
+        host = frame.get("host") or {}
+        if host.get("map") == "Farm":
+            occupied.add((host.get("x"),host.get("y")))
+        x, y = row["tile"]
+        for name, dx, dy in (("north",0,-1), ("south",0,1), ("east",1,0), ("west",-1,0)):
+            p = x+dx, y+dy
+            if p in area[0] and p not in occupied:
+                choices["walk:"+name] = ("walk_to", dict(x=p[0],y=p[1]))
+    return choices
+
+
+def _context(seat, frame, row, after, memory, history):
+    messages = [m for m in _social(row).get("messages") or ()
+                if m.get("day") == row["day"] and type(m.get("seq")) is int and m["seq"] > after
+                and isinstance(m.get("text"), str)]
+    world, farm = row.get("world") or {}, row.get("farm") or {}
+    bag = [{k:i.get(k) for k in ("id","displayName","count","quality","slot")} for i in row.get("items") or ()]
+    context = {
+        "身份": ROLES[seat], "责任田左上右下": PLOTS[seat],
+        "日期": [world.get("season"),world.get("dayOfMonth"),world.get("weather")],
+        "真人位置": frame.get("host"), "自己": {k:row.get(k) for k in ("map","tile","time","menu","energy")},
+        "聊天": [m["text"][:240] for m in messages[-8:]], "备忘": memory, "最近实际反馈": list(history),
+        "背包": bag, "视野": (world.get("nearby") or [])[:48], "表情": _social(row).get("emotes") or [],
+    }
+    if row["map"] == "Farm":
+        left,top,right,bottom = PLOTS[seat]
+        context["农场"] = [c for c in farm.get("crops", ()) if left<=c["x"]<=right and top<=c["y"]<=bottom][:40]
+    return context, max((m["seq"] for m in messages), default=after)
+
+
+def _think(result, seat, context):
+    # 线程只生成数据。控制权始终留在轮询游戏状态的席位循环。
+    try:
+        result.set_result(decide(seat, context))
+    except (Exception, SystemExit) as exc:
+        result.set_exception(exc)
+
+
+def play(seat, calls=None):
+    from farm_actions import _host
+    from farm_arrival import respond
+    from farm_gateway import Gateway
+    from farm_night import Night, due
+    from farm_permissions import execute
+    from farm_pot_order import tickets as requests
+
+    if seat not in SEATS:
+        raise ValueError("无效席位")
     history = deque(maxlen=6)
-    activity = deque(maxlen=10)
-    failures = 0
-    catalog = None
-    manual = None
+    night = Night(allowed=[seat])
+    session = pending = key = identity = None
+    after = failures = retry = 0
+    memory = ""
     log(seat, "started " + MODELS[seat])
-    while not STOP.exists():
+
+    def read():
+        f = _host()
+        return f, Gateway(read=lambda: f).view(seat)
+
+    def current(order=None):
         try:
-            s, host, me = check(seat)
-            blocked = menu_block(me.get("menu"))
-            if blocked:
-                if manual != blocked:
-                    print(SEATS[seat], blocked, flush=True)
-                    log(seat, blocked)
-                manual = blocked
-                time.sleep(1)
-                continue
-            manual = None
-            if asleep == s["day"]:
-                time.sleep(1)
-                continue
-            if day != s["day"] or catalog is None:
-                if day and s.get("stopAfterDay"):
+            f, v = read()
+            # 自由活动让位于任何新委托，已接的求助只随原单变更而撤销。
+            valid = _tickets(f) == tickets if order is None else any(t == order for t, _ in requests(f))
+            return (not STOP.exists() and _scene(v) == scene and valid
+                    and v["paused"] is False and not v["seatConflict"] and not due(f)
+                    and (v.get("hostNight") or {}).get("changingDay") is False)
+        except (KeyError, ValueError, OSError, TypeError, RuntimeError):
+            return False
+
+    try:
+        while not STOP.exists():
+            try:
+                frame, row = read()
+                scene, tickets = _scene(row), _tickets(frame)
+                if row["paused"] or row["seatConflict"] or STOP.exists():
                     return
-                catalog = list_tools(seat)
-                day = s["day"]
-                history.clear()
-                activity.clear()
-                log(seat, f"day {day} {s['time']}")
-            if bedtime(s, host):
-                if sleep(seat, activity, catalog=catalog):
-                    asleep = day
-                time.sleep(3)
-                continue
-            data = request("/api/feed?after=" + str(after))
-            entries = data["entries"]
-            chat = [[e["player"], e.get("text", "")[:240]] for e in entries
-                    if e.get("kind") in ("say", "chat", "message") and e.get("day") == day]
-            cursor = max([after] + [e["seq"] for e in entries])
-            context = {"身份": ROLES[seat], "责任田左上右下": PLOTS[seat],
-                       "日期": [s["season"], s["dayOfMonth"], s["weather"]],
-                       "真人位置": host.get("location"), "自己": me, "备忘": memory,
-                       "聊天": chat[-8:], "最近实际反馈": list(history),
-                       "背包": call(seat, "inventory", catalog=catalog)[0][:850],
-                       "视野": call(seat, "look", catalog=catalog, radius=8, kinds=["crops", "forage", "debris"])[0][:1520]}
-            if not history and me["location"] == "Farm":
-                context["农场"] = call(seat, "farm_summary", catalog=catalog)[0][:740]
-            log(seat, "thinking " + s["time"])
-            decision, cid = decide(seat, context)
-            if cid:
-                log(seat, "conversation " + str(cid)[:64])
-            s, host, me = check(seat)
-            if day != s["day"] or bedtime(s, host) or menu_block(me.get("menu")):
-                continue
-            line = " ".join(decision["say"].split())[:112]
-            if line and not line.startswith("/"):
-                call(seat, "say", catalog=catalog, text=line)
-                history.append("我说过 " + line)
-            memory = decision["memory"][:420]
-            after = cursor
-            failures = 0
-            log(seat, "plan " + ", ".join(str(a.get("tool"))[:24] for a in decision["actions"]))
-            for move in decision["actions"]:
-                s, host, me = check(seat)
-                if day != s["day"] or bedtime(s, host):
-                    break
-                try:
-                    tool, args = validate(seat, move, me["location"], me.get("menu"))
-                except (KeyError, TypeError, ValueError):
-                    history.append("动作参数被拒绝，检查是否属于自己的地块和允许的工具。")
-                    log(seat, "move rejected")
-                    break
-                if tool in ("use_tool", "harvest"):
-                    action = "water" if tool == "use_tool" else "harvest"
-                    work = work_tiles(seat, action, args["tiles"], catalog=catalog, day=day)
-                    history.append(json.dumps(work, ensure_ascii=False))
-                    if work["done"]:
-                        activity.append(action + " " + str(work["done"]))
-                    if work["remaining"] or work["unknown"]:
-                        break
+                bound = scene[2:]
+                if identity is not None and identity != bound:
+                    return
+                identity = bound
+                if session != scene[:2]:
+                    history.clear()
+                    after = 0
+                    session = scene[:2]
+                    key = None
+                    retry = 0
+                if night.handle(frame) or not _ready(frame, row):
+                    key = None
+                    time.sleep(FREE_POLL)
                     continue
-                result, ok = call(seat, tool, catalog=catalog, **args)
-                history.append(tool + " " + result[:580])
-                if not ok:
-                    break
-                if tool in REASONS:
-                    activity.append(tool.replace("_", " "))
-            time.sleep(4 if decision["actions"] else 10)
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.TimeoutExpired, AttributeError) as exc:
-            failures += 1
-            log(seat, "error " + type(exc).__name__ + (" " + str(exc)[:64] if isinstance(exc, RuntimeError) else ""))
-            if isinstance(exc, ConnectionRefusedError) or failures >= 6:
-                return
-            time.sleep(min(20, 3 * failures))
+                if calls and (request := calls.claim(frame, (seat,))):
+                    key = None  # 旧模型答复不能跟到新场景。
+                    reply = respond(seat, request[1], lambda: current(request[1]), _host, frame, team={seat: row["manual"]})
+                    history.append("房主求助 " + reply["text"])
+                    log(seat, reply["text"])
+                    if reply["status"] == "unknown":
+                        return
+                    continue
+                if pending is None:
+                    if time.monotonic() < retry:
+                        time.sleep(FREE_POLL)
+                        continue
+                    context, cursor = _context(seat, frame, row, after, memory, history)
+                    key = _decision_key(frame, row)
+                    pending = Future()
+                    Thread(target=_think, args=(pending, seat, context), daemon=True).start()
+                    continue
+                if key != _decision_key(frame, row):
+                    key = None
+                if not pending.done():
+                    time.sleep(FREE_POLL)
+                    continue
+                result, pending = pending, None
+                if key is None:
+                    continue
+                decision, cid = result.result()
+                moves = decision["actions"]
+                if (not isinstance(moves,list) or len(moves)>4 or not isinstance(decision["say"],str)
+                        or not isinstance(decision["memory"],str)):
+                    raise ValueError("无效的模型回复")
+                line = decision["say"].strip()
+                if line.startswith("/") or len(line)>112 or not line.isprintable():
+                    raise ValueError("拒绝命令、控制字符或超长发言")
+                if cid:
+                    log(seat, "conversation " + str(cid)[:64])
+                memory, after = decision["memory"][:420], cursor
+                retry = time.monotonic() + FREE_COOLDOWN[bool(moves)]
+                failures = 0
+                original_menu = row.get("menu"), _social(row).get("menuStamp")
+                for index, move in enumerate(([None] if line else []) + moves):
+                    latest, view = read()
+                    if index and view["phase"] == "unavailable" and not view.get("active"):
+                        until = time.monotonic() + 2
+                        while (view["phase"] == "unavailable" and not view.get("active") and not STOP.exists()
+                               and time.monotonic() < until and _scene(view) == scene and _tickets(latest) == tickets
+                               and (view.get("menu"), _social(view).get("menuStamp")) == original_menu):
+                            time.sleep(FREE_POLL)
+                            latest, view = read()
+                    if (not _ready(latest, view) or _scene(view) != scene or _tickets(latest) != tickets
+                            or (view.get("menu"), _social(view).get("menuStamp")) != original_menu
+                            or index == 0 and key != _decision_key(latest, view)):
+                        break
+                    if move is None and index == 0 and line:
+                        tool, args = "say", {"text": line}
+                    else:
+                        tool, args = validate(seat, move, view["map"], view.get("menu"))
+                    feedback, ok = execute(seat, tool, args, expected=view, current=current)
+                    history.append(tool + " " + feedback[:850])
+                    if not ok:
+                        break
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError, subprocess.TimeoutExpired, AttributeError) as exc:
+                key = None
+                failures += 1
+                log(seat, "error " + type(exc).__name__)
+                if isinstance(exc, ConnectionRefusedError) or failures >= 6:
+                    return
+                retry = time.monotonic() + min(20, 3 * failures)
+                time.sleep(FREE_POLL)
+    finally:
+        night.close()
 
 
 if __name__ == "__main__":
+    from farm_actions import _host
+    from farm_arrival import Calls
+
     with control_lock():
         log("crew", f"PID {os.getpid()}")
+        calls = Calls(_host() or {})
         with ThreadPoolExecutor(max_workers=len(SEATS)) as pool:
-            workers = [pool.submit(play, seat) for seat in SEATS]
+            workers = [pool.submit(play, seat, calls) for seat in SEATS]
             for worker in workers:
                 try:
                     worker.result()

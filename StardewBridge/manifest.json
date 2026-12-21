@@ -1,7 +1,7 @@
 {
   "Name": "自在法 · 星露谷求助",
   "Author": "zanex-dev",
-  "Version": "0.7.0",
+  "Version": "0.8.0",
   "Description": "F6 叫队友，F5 委托照料蟹笼，F7 撤销及停止输入，F9 授权共享箱。支持一至三名助手、分屏派单、多人农活、走访、出货、矿洞补给、巴士往返、街机挑战、建筑改造、递物、工坊、节庆和小游戏。JRP 提供只读快照。",
   "UniqueID": "ZanexDev.StardewBridge",
   "EntryDll": "StardewBridge.dll",

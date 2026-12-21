@@ -11,9 +11,9 @@ from zipfile import ZipFile, ZipInfo, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parent
 DIST = ROOT / "StardewBridge" / "dist"
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 MOD = f"StardewBridge-{VERSION}.zip"
-HOST_VERSION = "1.1.0"
+HOST_VERSION = "1.2.0"
 HOST_ADDON = f"可选/HostView-{HOST_VERSION}.zip"
 EXTRAS = ("先看这里.md", "星露谷求助.md", "INSTALL.md", "PLAYER_GUIDE.md", "MINING.md",
           "install.ps1", "farm_seats.example.json", "可选/双Codex与Gemini.json", "LICENSE")
@@ -22,7 +22,10 @@ TITLE = f"星露谷协作-{VERSION}"
 DOWNLOAD = f"jizaihou-stardew-{VERSION}-Windows.zip"
 CONTROLLERS = (
     "farm_actions.py", "farm_arrival.py", "farm_crew.py", "farm_daily.py", "farm_expedition.py", "farm_growing.py",
-    "farm_life.py", "farm_goals.py", "farm_autonomy.py", "farm_story.py", "farm_outfit.py", "farm_schedule.py", "farm_help.py",
+    "farm_gateway.py", "farm_receipts.py", "farm_life.py", "farm_goals.py", "farm_autonomy.py", "farm_story.py",
+    "farm_outfit.py", "farm_outing.py", "farm_schedule.py", "farm_help.py", "farm_ledger.py",
+    "farm_follow.py", "farm_together.py", "farm_memories.py", "farm_advice.py", "farm_journal.py",
+    "farm_events.py", "farm_reunion.py",
     "farm_models.py", "farm_night.py", "farm_panel.py", "farm_permissions.py",
     "farm_pot_order.py", "farm_seats.py", "farm_supplies.py", "farm_tasks.py", "stardew_plugin.py",
 )

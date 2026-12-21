@@ -19,11 +19,9 @@ def tickets(host):
         yield single, host.get("potReceipt") if "pot" in single else None
 
 
-def tend(seat, ticket, current, read_host):
-    cancelled = {"status": "cancelled", "text": "蟹笼委托已失效，停止处理。"}
-    unknown = {"status": "unknown", "text": "没有确认这次蟹笼操作的结果，请检查蟹笼和背包。"}
-    if not isinstance(ticket, dict) or seat not in SEATS or ticket.get("to") not in ("auto", seat):
-        return cancelled
+def valid(ticket):
+    if not isinstance(ticket, dict):
+        return False
     order = ticket.get("id")
     at, pot = ticket.get("at"), ticket.get("pot")
     if (not isinstance(order, str) or not re.fullmatch("[0-9a-f]{32}", order)
@@ -31,7 +29,16 @@ def tend(seat, ticket, current, read_host):
             or not isinstance(pot, dict)
             or any(type(p.get(k)) is not int or p[k] < 0 for p in (at, pot) for k in ("x", "y"))
             or max(abs(at[k] - pot[k]) for k in ("x", "y")) != 1):
+        return False
+    return True
+
+
+def tend(seat, ticket, current, read_host):
+    cancelled = {"status": "cancelled", "text": "蟹笼委托已失效，停止处理。"}
+    unknown = {"status": "unknown", "text": "没有确认这次蟹笼操作的结果，请检查蟹笼和背包。"}
+    if not valid(ticket) or seat not in SEATS or ticket.get("to") not in ("auto", seat):
         return cancelled
+    order = ticket["id"]
 
     try:
         if not current():

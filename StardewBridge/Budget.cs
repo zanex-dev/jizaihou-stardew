@@ -12,6 +12,7 @@ internal sealed class Budget
     public int P3 { get; set; }
     public int P4 { get; set; }
     public IReadOnlyDictionary<string, string> Names { get; set; } = Seats.Defaults;
+    public IReadOnlyDictionary<string, int[]> Plots { get; set; }
     public IReadOnlyDictionary<string, int> ClubCoins { get; set; }
     public IReadOnlyDictionary<string, int> StarTokens { get; set; }
     public IReadOnlyDictionary<string, int> CavernStairs { get; set; }
@@ -24,7 +25,31 @@ internal sealed class Budget
     {
         limits = helper.ReadConfig<Budget>();
         Seats.Configure(limits.Names);
+        if (!limits.ValidPlots()) limits.Plots = null;
     }
+
+    // 旧配置仍能使用原有按钮。自动田间动作要求整份责任田配置有效，边界均包含在内。
+    private bool ValidPlots()
+    {
+        if (Plots == null || Names == null || Plots.Count != Names.Count) return false;
+        var seen = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+        foreach (var (id, p) in Plots)
+        {
+            if (id is not ("p2" or "p3" or "p4") || !Names.TryGetValue(id, out var actor) ||
+                string.IsNullOrWhiteSpace(actor) || actor != actor.Trim() || !seen.Add(actor) ||
+                p is not { Length:4 } || p[0] < 0 || p[1] < 0 || p[2] > 300 || p[3] > 300 ||
+                p[0] > p[2] || p[1] > p[3]) return false;
+        }
+        foreach (var (a, p) in Plots)
+            foreach (var (b, q) in Plots)
+                if (string.CompareOrdinal(a,b) < 0 && p[0] <= q[2] && p[1] <= q[3] &&
+                    p[2] >= q[0] && p[3] >= q[1]) return false;
+        return true;
+    }
+
+    internal static int[] Plot(string seat, string name) =>
+        seat is "p2" or "p3" or "p4" && limits.Plots != null &&
+        limits.Plots.TryGetValue(seat, out var plot) && limits.Names[seat] == name ? (int[])plot.Clone() : null;
 
     public static int GoldLimit()
     {

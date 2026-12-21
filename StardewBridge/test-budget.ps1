@@ -124,14 +124,24 @@ namespace StardewBridge {
     }
     class Shipping {
         public static int Sold;
+        public static bool Path=true, Arrive;
+        public (string phase,string reason,int quantity) Result;
         public bool Busy;
         public object Read()=>Game1.currentLocation.NameOrUniqueName=="Bin"?new {busy=Busy,actions=new object[]{
             new {op="ship.walk",label="walk",confirm=true,args=new{}},
             new {op="ship.send",label="send",confirm=true,args=new{shipment=new {id="(O)24",count=3,slot=2,stamp="lot",quantity=1}}}
         }}:null;
         public void Stop()=>Busy=false;
-        public string Run(string op, JsonElement args){if(op=="ship.send") Sold++;else Busy=true;return "start";}
-        public string Tick() => null;
+        public string Run(string op, JsonElement args){
+            if(op=="ship.send") {Sold++;Result=("completed","shipped",1);}
+            else if(!Path)Result=("blocked","no_path",0);
+            else {Busy=true; Result=("started","walking",0);}
+            return "same display";
+        }
+        public string Tick(){
+            if(!Arrive)return null;
+            Result=("completed","arrived",0);Busy=false;return "same display";
+        }
     }
     class BinPassage {
         public bool Busy;
@@ -142,16 +152,20 @@ namespace StardewBridge {
         public string Tick() => null;
     }
     class Excursion:Booths {
+        public (string phase,string reason,int quantity) Result=>("started","travelling",0);
         public object Read(Farmer me)=>Game1.currentLocation.NameOrUniqueName=="BusStop" ?
             new { fare=500,actions=new[]{new {op="trip.bus",label="buy ticket",args=new{stamp="offer"},confirm=true}} } : null;
         public bool ExpectedMenu()=>Busy && Game1.activeClickableMenu is string s && s=="Bus";
     }
     class Festivals:Booths {
+        public (string phase,string reason,int quantity) Result=>Busy ? ("started","hunting",0) : ("completed","egg_limit",4);
+        public new void Tick(){base.Tick();if(Game1.currentLocation.NameOrUniqueName=="Eggs") Busy=false;}
         public System.Func<long,(string seat,Festivals controls,Farmer local)> Partner { get; init; }
         public void RaceMenuChanged(object menu,object map){}
         public bool ExpectedMineChange(object lastMenu)=>Busy && Game1.currentLocation.NameOrUniqueName=="MineNext" && Game1.activeClickableMenu==null;
         public void CancelMine(string reason){}
         public override object Read()=>Game1.currentLocation.NameOrUniqueName switch {
+            "Eggs" => new { actions=new[]{new {op="festival.eggs",label="hunt",args=new{max=4,key="private"},confirm=true}} },
             "Forest" => new { actions=new[]{new {op="festival.cast",label="one cast",args=new{},confirm=true}} },
             "SkullCave" => new {actions=new object[]{
                 new {op="festival.enterexpedition",label="enter",confirm=true,args=new{key="private",noSupplies=false,
@@ -212,10 +226,23 @@ namespace StardewBridge {
                 if (row.GetProperty("op").GetString()==op) return row.GetProperty("id").GetString();
             return null;
         }
-        static void Send(string id,bool confirmed=true){
-            File.Request=JsonSerializer.Serialize(new { id, confirmed, request="test",
+        static JsonElement Receipt()=>View().GetProperty("receipt");
+        static void Send(string id,bool confirmed=true,string request="test"){
+            File.Request=JsonSerializer.Serialize(new { id, confirmed, request,
                 expires=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()+7000 });
             Actions.Update(false);
+        }
+        static readonly Dictionary<string,int> Manual=new(){{"p2",2},{"p3",3}};
+        static void TeamSend(string op,object team,string routine="current"){
+            File.Request=JsonSerializer.Serialize(new { id=Find(op), confirmed=true, request="team-"+op,
+                team,routine,expires=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()+7000 });
+            Actions.Update(false,false,"current",Manual);
+        }
+        static void TeamChanged(string phase,string op){
+            var row=Receipt();
+            Check(row.GetProperty("phase").GetString()==phase && row.GetProperty("reason").GetString()=="team_changed"
+                && row.GetProperty("request").GetString()=="team-"+op && Find("play.stop")==null,
+                op+" lost team scope before any more input");
         }
         public static void Run(){
             Budget.Load(new IModHelper("{}"));
@@ -267,6 +294,25 @@ namespace StardewBridge {
             Check(!Allowed(1),"explicit P4 replaces default P2");
             Game1.player.Name="Gemini"; Check(!Allowed(1),"explicit P4 replaces default P3");
             Game1.player.Name="青禾"; Check(Allowed(100) && !Allowed(101),"P4 exact limit");
+            Check(Budget.Plot("p4","青禾")==null,"missing plot never authorizes field work");
+            var label = "{\"p4\":\"青禾\"}";
+            void Fields(string plots,string names) =>
+                Budget.Load(new IModHelper("{\"Names\":"+names+",\"P4\":100,\"Plots\":"+plots+"}"));
+            Fields("{\"p4\":[0,1,300,7]}",label);
+            var plot=Budget.Plot("p4","青禾");
+            Check(plot is [0,1,300,7] && Allowed(100),"custom field keeps gold bound");
+            plot[0]=6;
+            Check(Budget.Plot("p4","青禾")[0]==0,"observation cannot edit authorization");
+            Check(Budget.Plot("p1","青禾")==null && Budget.Plot("p4","旧名")==null,"host and changed roles blocked");
+            foreach(var invalid in new[]{"null","{}","{\"p2\":[1,1,2,2]}","{\"p4\":[0,1,2]}",
+                "{\"p4\":[0,1,3,301]}","{\"p4\":[-1,1,3,4]}","{\"p4\":[4,1,3,4]}","{\"p4\":[1,3,2,2]}"}) {
+                Fields(invalid,label);
+                Check(Budget.Plot("p4","青禾")==null && Allowed(100),"invalid field does not alter manual limit");
+            }
+            Fields("{\"p2\":[0,0,2,2],\"p4\":[2,2,4,5]}","{\"p2\":\"春\",\"p4\":\"青禾\"}");
+            Check(Budget.Plot("p4","青禾")==null,"inclusive boundaries cannot overlap");
+            Fields("{\"p4\":[3,4,3,4]}",label);
+            Check(Budget.Plot("p4","青禾") is [3,4,3,4],"one tile");
             Send(Button("p4"));
             Check(Construction.Charges==3,"P4 command routed and charged once");
             var stale=Button("p4");
@@ -369,7 +415,16 @@ namespace StardewBridge {
             Check(View().GetProperty("route").GetProperty("fare").GetInt32()==500,"route quoted on this screen");
             var offer=Find("trip.bus");
             Send(offer,false); Check(Find("play.stop")==null,"bus requires affirmative approval");
+            Check(Receipt().GetProperty("phase").GetString()=="rejected" &&
+                Receipt().GetProperty("reason").GetString()=="confirmation","unconfirmed bus receipt");
+            File.Request=JsonSerializer.Serialize(new {id=Find("trip.bus"), confirmed=true, request="old-team",
+                routine="revoked",team=new{p2=0,p3=0},expires=DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()+7000});
+            Actions.Update(false);
+            Check(Receipt().GetProperty("phase").GetString()=="rejected" &&
+                Find("play.stop")==null,"stale team cannot open ticket dialog");
             Send(Find("trip.bus"));
+            Check(Receipt().GetProperty("op").GetString()=="trip.bus" &&
+                Receipt().GetProperty("phase").GetString()=="started","ticket is not arrival");
             Game1.activeClickableMenu="Bus";Actions.Tick(false);
             Check(Booths.Ticks==4 && Find("play.stop")!=null,"continue only in the expected ticket dialog");
             Game1.activeClickableMenu="Shop";Actions.Tick(false);
@@ -391,6 +446,36 @@ namespace StardewBridge {
             ship=Find("ship.send");Game1.game1.IsActiveNoOverlay=false;Send(ship);
             Check(Shipping.Sold==0 && File.Request==null,"daily shipment cannot wait for game focus");
             Game1.game1.IsActiveNoOverlay=true;
+            Shipping.Path=false;
+            Send(Find("ship.walk"));
+            Check(Receipt().GetProperty("reason").GetString()=="no_path" &&
+                Receipt().GetProperty("phase").GetString()=="blocked","unreachable ship");
+            Shipping.Path=true;
+            Send(Find("ship.walk"),true,"first");
+            var stopFirst=Find("play.stop");
+            Check(Receipt().GetProperty("phase").GetString()=="started","walk accepted");
+            Shipping.Arrive=true;Actions.Tick(false);Shipping.Arrive=false;
+            Check(Receipt().GetProperty("reason").GetString()=="arrived" &&
+                Receipt().GetProperty("quantity").GetInt32()==0,"arrival ships nothing");
+            Send(Find("ship.walk"),true,"second");
+            Send(stopFirst,false,"stale");
+            Check(Receipt().GetProperty("phase").GetString()=="rejected" &&
+                Find("play.stop")!=null,"old stop cannot cancel another walk");
+            Send(Find("play.stop"),false,"cancel");
+            Check(Receipt().GetProperty("phase").GetString()=="cancelled" &&
+                Receipt().GetProperty("target").GetString()=="second","stop names actual owner");
+            var previousButton=Receipt().GetProperty("request").GetString();
+            var expired=Find("ship.walk");
+            Actions.NativeStarted("p2");
+            var midway=JsonSerializer.SerializeToElement(Actions.Snapshot()).GetProperty("players").GetProperty("p2");
+            Check(midway.GetProperty("busy").GetBoolean() && midway.GetProperty("buttons").GetArrayLength()==0 &&
+                  midway.GetProperty("receipt").GetProperty("request").GetString()==previousButton &&
+                  midway.GetProperty("name").GetString()==Game1.player.Name &&
+                  midway.GetProperty("focused").GetBoolean(),"native job retains identity and button receipt between updates");
+            Check(Find("ship.walk")!=expired,"native job expires previous offer");
+            Actions.Revoke("p2");
+            Check(!JsonSerializer.SerializeToElement(Actions.Snapshot()).GetProperty("players").TryGetProperty("p2",out _),
+                "released screen must disappear");
             Send(Find("ship.walk"));
             Check(JsonSerializer.SerializeToElement(Actions.Snapshot()).GetProperty("players").GetProperty("p2")
                 .GetProperty("shipping").GetBoolean(),"walk receipt and current busy reason are atomic");
@@ -404,8 +489,20 @@ namespace StardewBridge {
             Check(Find("play.stop")!=null,"clearing started");
             Actions.StopAll();Actions.Tick(false);
             Check(Find("play.stop")==null,"F7 interrupts clearing");
-            ship=Find("ship.send");Send(ship);Send(ship);
+            ship=Find("ship.send");Send(ship);
+            Check(Receipt().GetProperty("quantity").GetInt32()==1 &&
+                Receipt().GetProperty("reason").GetString()=="shipped","shipment quantity comes from verified branch");
+            Send(ship);
             Check(Shipping.Sold==1,"one approval can only ship once");
+            Game1.currentLocation.NameOrUniqueName="Eggs";
+            var eggs=Find("festival.eggs");
+            foreach(var row in View().GetProperty("buttons").EnumerateArray())
+                if(row.GetProperty("id").GetString()==eggs)
+                    Check(row.GetProperty("max").GetInt32()==4,"the egg cap is machine readable");
+            Send(eggs,true,"eggs");
+            Check(Receipt().GetProperty("reason").GetString()=="hunting","contest started");
+            Actions.Tick(false);
+            Check(Receipt().GetProperty("quantity").GetInt32()==4 && Receipt().GetProperty("request").GetString()=="eggs","score observed");
             Game1.currentLocation.NameOrUniqueName="SkullCave";
             var trip=View();
             Check(trip.GetProperty("neighbors").GetProperty("available").GetBoolean(),"neighbor snapshot available to this seat");
@@ -431,6 +528,62 @@ namespace StardewBridge {
             var item=JsonSerializer.SerializeToElement(Actions.Bags())[0].GetProperty("items")[0];
             Check(item.GetProperty("id").GetString()=="(O)403" && item.GetProperty("slot").GetInt32()==0 &&
                 item.GetProperty("safe").GetBoolean() && item.GetProperty("stamp").GetString()=="bag","bag view includes identity and eligibility");
+
+            // 日程跨屏接管要覆盖等待聚焦、游戏内确认、途中和最终出货。不在队内的席位不干预。
+            var team=new{p2=2,p3=3};
+            Game1.currentLocation=new Location{NameOrUniqueName="BusStop"};
+            TeamSend("trip.bus",team,"previous");
+            TeamChanged("rejected","trip.bus");
+            Game1.game1.IsActiveNoOverlay=false;
+            TeamSend("trip.bus",team);
+            Check(File.Request!=null,"team can still wait for focus without a takeover");
+            Manual["p3"]++;
+            Game1.game1.IsActiveNoOverlay=true;
+            Actions.Update(false,false,"current",Manual);
+            TeamChanged("rejected","trip.bus");
+            Manual["p3"]--;
+            TeamSend("trip.bus",team);
+            Check(Find("play.stop")!=null,"matching team opens ticket only once");
+            Game1.activeClickableMenu="Bus";
+            int prior=Booths.Ticks;
+            Manual["p3"]++;
+            Actions.Tick(false,"current",Manual);
+            TeamChanged("cancelled","trip.bus");
+            Check(Booths.Ticks==prior,"no confirm click after teammate takeover");
+            Game1.activeClickableMenu=null;
+            Manual["p3"]--;
+            Game1.currentLocation=new Location{NameOrUniqueName="SkullCave"};
+            TeamSend("festival.enterdelve",team);
+            Actions.Tick(false,"next",Manual);
+            TeamChanged("cancelled","festival.enterdelve");
+            Check(Booths.Ticks==prior,"no more combat input after routine changed");
+            Game1.currentLocation=new Location{NameOrUniqueName="Bin"};
+            int sold=Shipping.Sold;
+            foreach(var wrong in new object[]{null,new{},new{p2=2,p3=4},new{p3=3},new{p2=true},
+                    new{p1=0,p2=2},new{p2=-1},new{p2=2,p4=2147483648L}}) {
+                TeamSend("ship.send",wrong);
+                TeamChanged("rejected","ship.send");
+            }
+            Check(Shipping.Sold==sold,"invalid or revoked team cannot sell anything");
+            TeamSend("passage.clear",team);
+            TeamChanged("rejected","passage.clear");
+            TeamSend("ship.walk",team);
+            Manual["p4"]=1;
+            Actions.Tick(false,"current",Manual);
+            Check(Find("play.stop")!=null,"unrelated player does not cancel a team trip");
+            Manual["p3"]++;
+            Shipping.Arrive=true;
+            Actions.Tick(false,"current",Manual);
+            TeamChanged("cancelled","ship.walk");
+            TeamSend("ship.send",team);
+            TeamChanged("rejected","ship.send");
+            Check(Shipping.Sold==sold,"no sale even on a late walk completion");
+            Manual["p3"]--;
+            TeamSend("ship.walk",team);
+            Send(Find("play.stop"),false,"stop-team-owner");
+            Check(Receipt().GetProperty("target").GetString()=="team-ship.walk","no fresh team needed to stop owner");
+            TeamSend("ship.send",team);
+            Check(Shipping.Sold==sold+1 && Receipt().GetProperty("quantity").GetInt32()==1,"current team ships one");
         }
     }
 }

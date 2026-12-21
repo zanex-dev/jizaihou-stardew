@@ -14,13 +14,13 @@ namespace StardewBridge;
 // 每席独立。走路的授权到箱旁就结束，投递必须重新选择当下背包中的一堆。
 internal sealed class Shipping
 {
-    internal sealed record Shipment(string id, int slot, string stamp, int count, int quantity)
+    internal sealed record Shipment(string id, int slot, string stamp, int count, int quantity,int quality=0)
     {
         // 左键投原堆，右键投新拆出的一件。两个分支都要在原版清单末尾看到同一件回执。
         internal bool Verified(Item original, Item left, Item last, IList<Item> deliveries, int index)
         {
-            if (!Produce(original) || original.QualifiedItemId!=id || Depot.Stamp(original)!=stamp ||
-                !Produce(last) || last.Stack!=quantity || last.QualifiedItemId!=id ||
+            if (!Shippable(original) || original.Quality!=quality || original.QualifiedItemId!=id || Depot.Stamp(original)!=stamp ||
+                !Shippable(last) || last.Quality!=quality || last.Stack!=quantity || last.QualifiedItemId!=id ||
                 index<0 || deliveries.Count!=index+1 || deliveries[index]!=last) return false;
             if (quantity==count) return left==null && last==original;
             return quantity==1 && count>1 && left==original && left.Stack==count-1 && last!=original;
@@ -39,9 +39,17 @@ internal sealed class Shipping
     private int day, frames, stepFrames, replans;
     private Stack<Point> route;
     public bool Busy => actor != null;
+    public (string phase,string reason,int quantity) Result { get; private set; }
+
+    private string Report(string phase,string reason,string text,int quantity=0)
+    {
+        Result=(phase,reason,quantity);
+        return text;
+    }
 
     public void Stop()
     {
+        if (Busy) Result=("cancelled","stopped",0);
         actor = null;
         origin = null;
         route = null;
@@ -82,11 +90,14 @@ internal sealed class Shipping
         item.QualifiedItemId is "(O)24" or "(O)192" or "(O)264" or "(O)256" or "(O)258" or "(O)260" or
             "(O)278" or "(O)272" or "(O)280" or "(O)282";
 
+    private static bool Shippable(Item item) => Depot.Plain(item) && item.Stack<=999 &&
+        !item.isLostItem && string.IsNullOrEmpty(item.SetFlagOnPickup);
+
     private static bool Eligible(Farmer me, int slot)
     {
         if (slot < 0 || slot >= me.MaxItems || slot >= me.Items.Count) return false;
         var item = me.Items[slot];
-        if (!Produce(item) || !item.canBeShipped() || string.IsNullOrEmpty(item.Name)) return false;
+        if (!Shippable(item) || !item.canBeShipped() || string.IsNullOrEmpty(item.Name)) return false;
         for (int i=0; i<me.Items.Count; i++)
         {
             if (i==slot || me.Items[i] is not StardewValley.Object other) continue;
@@ -123,13 +134,14 @@ internal sealed class Shipping
                 return "确认后走到箱旁，抵达后另行确认出货";
             }
             var item = me.Items[i];
-            var one = new Shipment(item.QualifiedItemId,i,Depot.Stamp(item),item.Stack,1);
-            void Add(Shipment s) => actions.Add(new("ship.send",$"出货 {item.DisplayName} ×{s.quantity}（背包 {i+1}）",
+            var one = new Shipment(item.QualifiedItemId,i,Depot.Stamp(item),item.Stack,1,item.Quality);
+            string grade=item.Quality switch { 1=>"银星",2=>"金星",4=>"铱星",_=>"普通" };
+            void Add(Shipment s) => actions.Add(new("ship.send",$"出货 {grade}{item.DisplayName} ×{s.quantity}（背包 {i+1}）",
                                                    offer with { shipment = s }));
             Add(one);
             if (item.Stack > 1) Add(one with { quantity=item.Stack });
         }
-        return actions.Count > 0 ? "已到出货箱旁" : "没有单独一堆的普通蔬果可供出货";
+        return actions.Count > 0 ? "已到出货箱旁" : "没有可单独核实的出货物品";
     }
 
     public object Read()
@@ -143,13 +155,15 @@ internal sealed class Shipping
             if (Eligible(Game1.player,i))
             {
                 var item=Game1.player.Items[i];
-                lots.Add(new { id=item.QualifiedItemId, slot=i, count=item.Stack, stamp=Depot.Stamp(item) });
+                lots.Add(new { id=item.QualifiedItemId, slot=i, count=item.Stack, quality=item.Quality,
+                    daily=Produce(item), stamp=Depot.Stamp(item) });
             }
         return new { status, adjacent=near!=null, busy=Busy, lots, actions };
     }
 
     public string Run(string op, JsonElement args)
     {
+        Result=("rejected","offer_changed",0);
         if (Busy || args.ValueKind != JsonValueKind.Object || !Context.IsWorldReady ||
             Game1.currentLocation is not Farm map || Context.IsMainPlayer) return Changed;
         var me = Game1.player;
@@ -161,13 +175,13 @@ internal sealed class Shipping
             if (button.op != op || JsonSerializer.Serialize(button.args) != raw) continue;
             if (op == "ship.send") return Send(map,me,near,button.args);
             var path = Plan(map,me,null);
-            if (path == null || path.Count == 0) return NoPath;
+            if (path == null || path.Count == 0) return Report("blocked","no_path",NoPath);
             actor = me;
             origin = map;
             day = button.args.day;
             route = path;
             frames = stepFrames = replans = 0;
-            return "已开始走向出货箱";
+            return Report("started","walking","已开始走向出货箱");
         }
         return Changed;
     }
@@ -227,20 +241,20 @@ internal sealed class Shipping
     private static Stack<Point> Plan(Farm map, Farmer me, Point? avoid) =>
         Path(me.TilePoint,Goals(map),p => p != avoid && Walkable(map,me,p));
 
-    private string End(string reason)
+    private string End(string phase,string reason,string text)
     {
         Stop();
-        return reason;
+        return Report(phase,reason,text);
     }
 
     public string Tick()
     {
         if (!Busy) return null;
         if (!Context.IsWorldReady || Game1.player != actor || Game1.currentLocation != origin ||
-            Game1.Date.TotalDays != day || !Ready(origin,actor)) return End("出货行走已停止，请接管本席");
-        if (++frames > 5400) return End(NoPath);
+            Game1.Date.TotalDays != day || !Ready(origin,actor)) return End("interrupted","control_changed","出货行走已停止，请接管本席");
+        if (++frames > 5400) return End("blocked","timeout",NoPath);
         foreach (var bin in Bins(origin))
-            if (Adjacent(bin,actor.TilePoint,out _)) return End("已到出货箱旁");
+            if (Adjacent(bin,actor.TilePoint,out _)) return End("completed","arrived","已到出货箱旁");
         var center = actor.StandingPixel;
         while (route.TryPeek(out var next))
         {
@@ -251,15 +265,15 @@ internal sealed class Shipping
                 stepFrames = 0;
                 continue;
             }
-            if (Math.Max(Math.Abs(dx),Math.Abs(dy))>100) return End(Changed);
+            if (Math.Max(Math.Abs(dx),Math.Abs(dy))>100) return End("interrupted","displaced",Changed);
             if (++stepFrames>75 || !Walkable(origin,actor,next)) break;
             int dir = Math.Abs(dx)>Math.Abs(dy) ? dx>0 ? 1 : 3 : dy>0 ? 2 : 0;
-            return Booths.HoldMove(dir) ? null : End("检测到其他输入，已停止走向出货箱");
+            return Booths.HoldMove(dir) ? null : End("interrupted","input_busy","检测到其他输入，已停止走向出货箱");
         }
-        if (++replans>2) return End(NoPath);
+        if (++replans>2) return End("blocked","no_path",NoPath);
         route = Plan(origin,actor,route.TryPeek(out var blocked) ? blocked : null);
         stepFrames = 0;
-        return route == null ? End(NoPath) : null;
+        return route == null ? End("blocked","no_path",NoPath) : null;
     }
 
     private static bool Original(ItemGrabMenu menu, ShippingBin bin, Farmer me)
@@ -277,20 +291,20 @@ internal sealed class Shipping
             handler.Method.DeclaringType==typeof(ShippingBin) && handler.Method.Name=="shipItem";
     }
 
-    private static string Send(Farm map, Farmer me, ShippingBin bin, Offer offer)
+    private string Send(Farm map, Farmer me, ShippingBin bin, Offer offer)
     {
         var s = offer.shipment;
         var item = me.Items[s.slot];
         if (!Booths.OpenBin(bin,new(offer.tileX,offer.tileY)) ||
             Game1.activeClickableMenu is not ItemGrabMenu menu || !Original(menu,bin,me))
-            return "未核实原版出货菜单，未点击物品";
+            return Report("rejected","unexpected_menu","未核实原版出货菜单，未点击物品");
         try
         {
             if (!Idle() || Game1.oldKBState.GetPressedKeyCount()!=0 || Game1.player!=me ||
                 Game1.currentLocation!=map || me.TilePoint!=new Point(offer.x,offer.y) ||
                 !Adjacent(bin,me.TilePoint,out var tile) || tile!=new Point(offer.tileX,offer.tileY) ||
                 !Eligible(me,s.slot) || me.Items[s.slot]!=item || item.Stack!=s.count || item.QualifiedItemId!=s.id ||
-                Depot.Stamp(item)!=s.stamp || s.slot>=menu.inventory.inventory.Count) return Changed;
+                Depot.Stamp(item)!=s.stamp || item.Quality!=s.quality || s.slot>=menu.inventory.inventory.Count) return Changed;
             var p = menu.inventory.inventory[s.slot].bounds.Center;
             if (!menu.isWithinBounds(p.X,p.Y) || menu.inventory.getInventoryPositionOfClick(p.X,p.Y)!=s.slot ||
                 menu.lastShippedHolder==null || menu.lastShippedHolder.containsPoint(p.X,p.Y) ||
@@ -304,8 +318,8 @@ internal sealed class Shipping
             else return Changed;
 
             if (deliveries!=map.getShippingBin(me) || !s.Verified(item,me.Items[s.slot],map.lastItemShipped,deliveries,index) ||
-                !Original(menu,bin,me)) return Unverified;
-            return $"已核实出货 ×{s.quantity}";
+                !Original(menu,bin,me)) return Report("unknown","unverified",Unverified);
+            return Report("completed","shipped",$"已核实出货 ×{s.quantity}",s.quantity);
         }
         finally
         {

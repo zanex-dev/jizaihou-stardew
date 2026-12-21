@@ -1,4 +1,4 @@
-param([string]$Game = "${env:ProgramFiles(x86)}\Steam\steamapps\common\Stardew Valley")
+param([string]$Game = "${env:ProgramFiles(x86)}\Steam\steamapps\common\Stardew Valley", [string]$NativeCases)
 $ErrorActionPreference = 'Stop'
 $refs = foreach ($name in 'System.Private.CoreLib','netstandard','mscorlib','System.Runtime','System.Collections','System.Text.Json','System.Memory','System.Xml.ReaderWriter','System.Private.Xml','MonoGame.Framework','Stardew Valley','StardewValley.GameData','StardewModdingAPI','smapi-internal\SMAPI.Toolkit.CoreInterfaces','xTile') {
     [Microsoft.CodeAnalysis.MetadataReference]::CreateFromFile((Join-Path $Game "$name.dll"))
@@ -163,8 +163,13 @@ namespace StardewValley
         public bool IsTileOccupiedBy(Vector2 tile,CollisionMask mask)=>mask==CollisionMask.Farmers ? players.Contains(tile) : Objects.ContainsKey(tile);
     }
     public class NPC { public string Name; public string displayName=>Name; public Point TilePoint; }
+    public record Prop(int X,int Y) {
+        public bool isColliding(Rectangle area)=>area.Intersects(new Rectangle(X*64,Y*64,64,64));
+    }
     public class Event
     {
+        public List<Prop> festivalProps=new();
+        public bool AwardEgg=true;
         private readonly HashSet<long> festivalWinners=new();
         public void Award(params long[] ids){festivalWinners.Clear();festivalWinners.UnionWith(ids);}
         public bool specialEventVariable2;
@@ -184,12 +189,18 @@ namespace StardewValley
             Game1.activeClickableMenu=null;
         }
         public bool isSpecificFestival(string name)=>isFestival && name==id;
-        public bool checkAction(xTile.Dimensions.Location t, int v, Farmer me) {Opens++;return true;}
+        public bool checkAction(xTile.Dimensions.Location t, int v, Farmer me) {
+            Opens++;
+            if (AwardEgg && playerControlSequenceID=="eggHunt" && festivalProps.Remove(new(t.X,t.Y))) me.festivalScore++;
+            return true;
+        }
         public bool TryStartEndFestivalDialogue(Farmer me) {Leaves++;return true;}
         public bool canPlayerUseTool()=>Permit;
     }
     public class Item
     {
+        public bool isLostItem;
+        public string SetFlagOnPickup;
         public string QualifiedItemId = "(O)24";
         public string Name=>QualifiedItemId;
         public string DisplayName => QualifiedItemId;
@@ -585,7 +596,7 @@ namespace StardewBridge
         public static Dictionary<long,(string seat,Festivals controls,Farmer local)> Local=new();
         public static (string seat,Festivals controls,Farmer local) MinePartner(long id)=>Local.GetValueOrDefault(id);
     }
-    public static class FestivalChecks
+    public static partial class FestivalChecks
     {
         static int checks;
         static Festivals f = new();
@@ -2230,7 +2241,7 @@ namespace StardewBridge
 }
 '@
 
-$tests = [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($fixture)
+$tests = [Microsoft.CodeAnalysis.CSharp.CSharpSyntaxTree]::ParseText($fixture+$NativeCases)
 $mock = [Microsoft.CodeAnalysis.CSharp.CSharpCompilation]::Create('FestivalsOffline',
     [Microsoft.CodeAnalysis.SyntaxTree[]]@($src[0],$src[1],$src[2],$src[3],$src[4],$src[5],$src[6],$src[7],$src[8],$src[9],$tests),[Microsoft.CodeAnalysis.MetadataReference[]]$refs[0..9],$options)
 $buffer = [IO.MemoryStream]::new()
@@ -2241,4 +2252,5 @@ if (!$result.Success) {
 }
 [void][Reflection.Assembly]::LoadFrom((Join-Path $Game 'MonoGame.Framework.dll'))
 $cases = [Reflection.Assembly]::Load($buffer.ToArray()).GetType('StardewBridge.FestivalChecks')
-Write-Output "$($cases::Run()) festival checks passed."
+if($NativeCases) { Write-Output "$($cases::Native()) native festival checks passed." }
+else { Write-Output "$($cases::Run()) festival checks passed." }

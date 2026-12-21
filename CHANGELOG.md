@@ -1,5 +1,27 @@
 # 更新日志 · Changelog
 
+## 0.8.0 · 一起过农场生活 / A day on the farm
+
+**[Windows ZIP · 0.8.0](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.0/jizaihou-stardew-0.8.0-Windows.zip)** · [SHA-256](https://github.com/zanex-dev/jizaihou-stardew/releases/download/v0.8.0/SHA256.txt) · [升级说明](docs/releases/0.8.0.md#简体中文) · [Upgrade notes](docs/releases/0.8.0.md#english)
+
+### 简体中文
+
+- **原生分屏。** StardewBridge 0.8.0 直接接入游戏的本地分屏，移除了 StardewMCP 依赖。用 `jz_join` 确认角色和副屏，**F7** 停止派单并交还控制。等待模型回复时，房主可以继续玩。
+- **一起干活，也能临时改主意。** 打开[一起浇水和同行](星露谷求助.md#一起浇水和同行)，队友会从同一垄的另一端浇过来。按 **F4** 邀他散步，进店时他可以在门口等你。跟钓另行开启。农活日程中，**F6** 求助和 **F5** 蟹笼委托可以并存。
+- **队友近况与日记。** 可选的 Host View 1.2.0 新增队友栏、沉浸模式和农场日记。一起浇过的菜成熟时，队友可能招呼你来收。下雨时，钓过鱼的同伴可能再约你。基础互动在本地运行，允许模型提起往事的选项默认关闭。
+- **中断与恢复。** 部分田地被围时先做能到达的格子。通路恢复后重新查看田况。房主抢先浇过的格子，在派单前确认后不扣队友次数。可[查账本并预览续作](星露谷求助.md#中断后继续日程)，结果不明的动作不会自动重发。
+- **本地房主语音。** 支持中、英、日语音包，按住 **V** 换语言、调音量或静音。升级保留受支持的本地录音和设置。标准包不附带录音。
+- **从 0.7.0 升级。** 请同步更换桥接和 Python 控制器，重新同步名单与责任田。使用 Host View 时，另装同一整包里的 1.2.0。
+
+### English
+
+- **Native split-screen.** StardewBridge 0.8.0 now uses Stardew Valley’s local split-screen directly. StardewMCP is no longer required. Confirm characters and screens with `jz_join`. **F7** stops new orders and hands control back. The host can keep playing during model requests.
+- **Working together.** Enable [shared watering and walks](PLAYER_GUIDE.md#water-together-and-take-a-walk) to meet halfway along a row. Invite a farmhand with **F4**. They can wait outside a shop or, with fishing enabled, cast beside you. An **F6** call and an **F5** crab pot order can now coexist during daily work.
+- **Crew and journal.** Optional Host View 1.2.0 adds a crew bar, immersive mode and a farm journal. A farmhand may call you over when a shared crop ripens or invite you fishing again when it rains. These moments run locally. Model recall is off by default.
+- **Interruptions and recovery.** Farmhands work reachable tiles first and check the field again when a path opens. A tile you finish before dispatch costs the helper no action once verified. Review the ledger before [resuming a schedule](PLAYER_GUIDE.md#daily-farm-work). Unconfirmed actions are never retried automatically.
+- **Local host voices.** Hold **V** to switch between installed Chinese, English and Japanese packs, adjust volume or mute. The installer keeps supported clips and settings. The standard bundle contains no recordings.
+- **Upgrading from 0.7.0.** Replace the bridge and Python scripts together, then sync names and plots. If you use Host View, install 1.2.0 separately from the same bundle.
+
 ## 0.7.0 · 自主生活与长期协作 / Autonomous schedules and shared goals
 
 [中文发行说明](docs/releases/0.7.0.md#简体中文) · [English release notes](docs/releases/0.7.0.md#english)

@@ -19,7 +19,7 @@ internal static class Delivery
         public TimeSpan? Removed;
     }
     private static readonly Dictionary<long, Pending> waiting = new();
-    private static readonly Dictionary<long, string> reports = new();
+    private static readonly Dictionary<long, (string phase, string text)> reports = new();
 
     public static void Reset()
     {
@@ -67,16 +67,16 @@ internal static class Delivery
     {
         var actions = new List<object>();
         if (!Context.IsWorldReady || !Game1.player.IsLocalPlayer)
-            return new { status = "等待玩家进入游戏", actions };
+            return new { phase = "unavailable", status = "等待玩家进入游戏", pending = false, actions };
         var who = Game1.player;
         foreach (var (offer, target, gift) in Choices())
             actions.Add(new { op = "delivery.offer", label =
                 $"递给 {target.Name} · {gift.DisplayName} ×1（品质 {gift.Quality}，第 {offer.slot+1} 格）",
                 args = offer, confirm = true });
-        reports.TryGetValue(who.UniqueMultiplayerID, out string report);
+        reports.TryGetValue(who.UniqueMultiplayerID, out var report);
         bool pending = waiting.ContainsKey(who.UniqueMultiplayerID);
-        string status = report ?? (actions.Count == 0 ? "请与收件人相邻，并确认物品可送且对方有空位" : "选择一份物品，收件人自主决定是否接收");
-        return new { status, sender = who.Name, pending, actions };
+        string status = report.text ?? (actions.Count == 0 ? "请与收件人相邻，并确认物品可送且对方有空位" : "选择一份物品，收件人自主决定是否接收");
+        return new { phase = report.phase ?? "idle", status, sender = who.Name, pending, actions };
     }
 
     public static string Run(string op, JsonElement args)
@@ -108,7 +108,9 @@ internal static class Delivery
             }
             Game1.activeClickableMenu = new PendingProposalDialog();
             waiting[who.UniqueMultiplayerID] = new Pending(offer, proposal, target, item.DisplayName, before, received, oldSlot);
-            return reports[who.UniqueMultiplayerID] = $"已询问 {target.Name} 是否收下{item.DisplayName} ×1，等待答复";
+            string message = $"已询问 {target.Name} 是否收下{item.DisplayName} ×1，等待答复";
+            reports[who.UniqueMultiplayerID] = ("waiting", message);
+            return message;
         }
         return "请确认双方仍相邻、原物品未变、收方有空位，且没有其他待答复的请求";
     }
@@ -126,17 +128,17 @@ internal static class Delivery
         int gained = Count(p.Receiver, p.Offer) - p.ReceivedBefore;
         bool accepted = p.Request.response.Value == ProposalResponse.Accepted && !p.Request.canceled.Value;
         if (accepted && sent == 1 && gained == 1)
-            reports[id] = $"{p.Receiver.Name} 已收下{p.Name} ×1，双方背包已核对";
+            reports[id] = ("accepted", $"{p.Receiver.Name} 已收下{p.Name} ×1，双方背包已核对");
         else if (!accepted && sent == 0 && gained == 0 &&
                  (p.Request.canceled.Value || p.Request.response.Value == ProposalResponse.Rejected))
-            reports[id] = "递物已撤销或被拒收，双方物品未变";
+            reports[id] = ("declined", "递物已撤销或被拒收，双方物品未变");
         else
         {
             // 分屏背包同步可能晚于请求结束。
             var now = Game1.currentGameTime.TotalGameTime;
             p.Removed ??= now;
             if (now - p.Removed.Value < TimeSpan.FromSeconds(3)) return;
-            reports[id] = "递物结果尚未核实，请核对双方背包，不要重复发送";
+            reports[id] = ("unknown", "递物结果尚未核实，请核对双方背包，不要重复发送");
         }
         waiting.Remove(id);
     }

@@ -75,6 +75,12 @@ public static class ShippingChecks {
         Check(!one.Verified(source,Parsnip(3),single,sold,1),"replaced remainder");
         single.Quality=1;
         Check(!one.Verified(source,source,single,sold,1),"wrong quality");
+        source.Quality=2;single.Quality=2;
+        Check(!one.Verified(source,source,single,sold,1),"cannot change quality after approval");
+        Check((one with {quality=2}).Verified(source,source,single,sold,1),"explicit gold quality");
+        single.questItem.Value=true;
+        Check(!(one with {quality=2}).Verified(source,source,single,sold,1),"quest items remain protected");
+        single.questItem.Value=false;source.Quality=0;
         single.Quality=0; single.Stack=2; source.Stack=2;
         Check(!one.Verified(source,source,single,sold,1),"Shift took half, not one");
         Check(!(one with { quantity=2 }).Verified(source,source,single,sold,1),"never authorize arbitrary quantities");

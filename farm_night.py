@@ -1,40 +1,61 @@
-"""每晚通知在线农场工各一次，房主自行决定何时睡觉。"""
+"""按分屏实际就寝阶段派单。日记只留在本轮本地记录中。"""
 from http.client import HTTPException
 from threading import Lock, Thread
-import time
 
 import farm_crew as crew
+from farm_gateway import Gateway, grant_ready
 
 
-def _late(state):
-    hour = (state.get("time") or "").partition(":")[0]
-    return hour.isdigit() and int(hour) >= 22
+def due(frame):
+    """准备节庆、过场和正在换日时不能派就寝单。"""
+    control = frame.get("control") or {}
+    day = control.get("day")
+    clock = frame.get("time")
+    n = (control.get("native") or {}).get("night") or {}
+    return (type(day) is int and day >= 0 and type(n.get("day")) is int and n["day"] == day
+            and n.get("changingDay") is False and n.get("blocked") is False and n.get("due") is True
+            and (n.get("waiting") is True and n.get("readyCheck") is True
+                 or n.get("readyCheck") is False and type(clock) is int and 2200 <= clock < 2600))
 
 
-def due(state, host):
-    return host.get("menu") == "ReadyCheckDialog" or _late(state)
+def _eligible(row):
+    if (row.get("phase") != "ready" or not grant_ready(row) or row.get("active") or not (row.get("grants") or {}).get("bedtime")
+            or row.get("sleep") not in ("awake", "in_bed") or row.get("seatConflict")):
+        return False
+    location = row.get("map")
+    world = row.get("world") or {}
+    home, bed = world.get("home"), world.get("bed")
+    if (not location or location.startswith(("Mine", "UndergroundMine", "SkullCave", "VolcanoDungeon", "QuarryMine"))
+            or not home or not isinstance(bed, list) or len(bed) != 2
+            or any(type(n) is not int or n < 0 for n in bed)):
+        return False
+    # 游戏端只在本人床上且原版选项和床均匹配时签发这个特例。
+    if row.get("menu") or row.get("dialogue"):
+        return row.get("menu") == "DialogueBox" and row["sleep"] == "in_bed" and location == home
+    return True
 
 
-def _waiting_for_bed(host):
-    # 节庆入场也会出现 ReadyCheckDialog，只有睡眠准备才会附带 sleep 进度。
-    return host.get("menu") == "ReadyCheckDialog" and bool(host.get("sleep") or host.get("inBed"))
-
-
-def daily_due(state, host):
-    return _late(state) or _waiting_for_bed(host)
+def _binding(row, advance=0):
+    return (row["session"], row["routine"], row["day"], row["farmer"], row["screen"],
+            row["manual"], row["name"], row["nextSeq"]+advance)
 
 
 class Night:
-    def __init__(self, *, allowed=None, authorized=None, summaries=None):
-        self._daily = allowed is not None or authorized is not None or summaries is not None
-        self._allowed = None if allowed is None else frozenset(allowed)
+    def __init__(self, *, allowed=None, authorized=None, summaries=None, read=None, on_goodnight=None):
+        self._allowed = frozenset(crew.SEATS if allowed is None else allowed)
+        self._team = allowed is not None
         self._authorized = authorized
-        self._summaries = summaries if summaries is not None else {}
+        self._summaries = {} if summaries is None else summaries
+        self._read = read
+        self._on_goodnight = on_goodnight
+        self._beds = {}
         self._lock = Lock()
         self._day = None
-        self._sent_day = None
         self._closed = False
         self._workers = []
+        self._sent = set()
+        self.notes = {}
+        self.results = {}
 
     @property
     def busy(self):
@@ -43,127 +64,135 @@ class Night:
     def close(self):
         self._closed = True
 
-    def handle(self, state, host):
-        day = state.get("day")
+    def _last_sleeper(self, frame):
+        # 游戏各屏共用递增的 sample。网络回执或工作线程返回的先后顺序不代表上床顺序。
+        if not self._beds or self._beds.keys() != self._allowed:
+            return None
+        control = frame["control"]
+        host = control["players"]["p1"]
+        phase = control["native"]["night"]
+        if (phase.get("waiting") is not False or phase.get("readyCheck") is not False or host.get("menu")
+                or host.get("festival") or host.get("minigame")):
+            return None
+        client = Gateway(read=lambda: frame)
+        order = {}
+        for seat, binding in self._beds.items():
+            try:
+                row = client.view(seat)
+            except (ValueError, RuntimeError, KeyError, TypeError):
+                return None
+            evidence = self.results[seat].get("evidence") or {}
+            after = evidence.get("afterSample")
+            panel = control["players"].get(seat) or {}
+            if (binding != _binding(row) or row.get("seatConflict") or row.get("active")
+                    or panel.get("name") != row.get("name") or panel.get("focused") is not True
+                    or row.get("sleep") not in ("waiting","asleep")
+                    or evidence.get("inBed") is not True or evidence.get("actorConfirmed") is not True
+                    or evidence.get("phase") not in ("waiting","asleep")
+                    or row.get("map") != evidence.get("map") or row.get("tile") != evidence.get("tile")
+                    or type(after) is not int or type(row.get("sample")) is not int
+                    or not 0 < after <= row["sample"] or after in order):
+                return None
+            order[after] = seat
+        return order[max(order)]
+
+    def handle(self, frame):
+        control = frame.get("control") or {}
+        host = (control.get("players") or {}).get("p1") or {}
+        day = control.get("day")
+        native = control.get("native") or {}
+        phase = native.get("night") or {}
+        routine = frame.get("routine") or {}
         with self._lock:
-            # StardewMCP 的 day 是从 1 开始的农场日。清晨也要作废前一晚未返回的读取。
-            if self._daily and (type(day) is not int or day < 1 or self._day is not None and day < self._day):
+            if (self._closed or type(day) is not int or day < 0 or self._day is not None and day < self._day
+                    or not crew.SAVE or frame.get("save") != crew.SAVE or not crew.HOST or host.get("name") != crew.HOST
+                    or not control.get("session") or not routine.get("id")):
                 return True
-            self._day = day
-            if day is not None and self._sent_day == day:
+            if self._day != day:
+                self._day = day
+                self._sent.clear()
+                self._beds.clear()
+                self.results.clear()
+                self.notes.clear()
+            # 房主已经等睡时没有主屏通知的机会。即使随后取消，也不补发之前的晚安。
+            if phase.get("changingDay") or phase.get("readyCheck") or phase.get("waiting"):
+                self._beds.clear()
+            if phase.get("changingDay"):
                 return True
-            # 跨天时分屏会分批恢复，上一晚的准备框可能仍挂在清晨的快照里。
-            if self._daily and any((p.get("state") or {}).get("night")
-                                   for p in state.get("players", ()) if p.get("active")):
+            if not due(frame):
+                return bool(self._sent)
+            if frame.get("paused") is not False or host.get("focused") is not True or crew.STOP.exists():
                 return True
-            if not (daily_due(state, host) if self._daily else due(state, host)):
-                return False
-            if self._daily and host.get("menu") and not _waiting_for_bed(host):
-                return True
-            if self._closed or self.busy or day is None or state.get("saveFolder") != crew.SAVE or state.get("stopNow"):
-                return True
-            self._sent_day = day
-            # go_to_bed 可能等到次日才返回，各席和主监听都不能互相等待。
-            self._workers = [Thread(target=self._return_home, args=(seat, day, self._summaries.get(seat)), daemon=True)
-                             for seat in crew.online(state) if self._allowed is None or seat in self._allowed]
-            for worker in self._workers:
+            self._workers = [w for w in self._workers if w.is_alive()]
+            for seat, row in (native.get("seats") or {}).items():
+                if (seat not in self._allowed or seat in self._sent or seat not in crew.SEATS
+                        or row.get("name") != crew.SEATS[seat] or crew.SEATS[seat] == crew.HOST
+                        or row.get("day") != day or not _eligible(row)):
+                    continue
+                # 先占本席当天的一次派单，再让各席独立过门、碰床、等候。
+                self._sent.add(seat)
+                manual = routine.get("manual") or {}
+                expected = dict(row, session=control["session"], routine=routine["id"],
+                                late=phase.get("waiting") is False and phase.get("readyCheck") is False,
+                                team={s:manual.get(s, 0) for s in self._allowed} if self._team else None)
+                worker = Thread(target=self._return_home, args=(seat, expected), daemon=True)
+                self._workers.append(worker)
                 worker.start()
-            return True
+            speaker = self._last_sleeper(frame)
+            if speaker:
+                self._beds.clear()
+        if speaker and not self._closed and self._day == day and not crew.STOP.exists():
+            try:
+                self._on_goodnight(speaker)
+            except (OSError, ValueError) as exc:
+                print("未能显示晚安，已核实的就寝结果不变。", exc, flush=True)
+        return True
 
-    def _current(self, seat, day, *, arriving=False):
-        # 0.8.0 到家回执可能比过门淡出结束早几帧。只等这次过门，不重发移动或就寝。
-        deadline = time.monotonic() + 3
-        while True:
-            if self._closed or self._day != day or crew.STOP.exists():
-                return
-            s = crew.request("/api/state")
-            if (self._closed or self._day != day or crew.STOP.exists() or s.get("stopNow") or s.get("day") != day
-                    or s.get("saveFolder") != crew.SAVE):
-                return
-            if not arriving:
-                break
-            me = crew._players(s).get(seat, {})
-            if me.get("night") != "newDay:False fade:True sync:none":
-                break
-            if time.monotonic() >= deadline or me.get("name") != crew.SEATS[seat] or me.get("menu"):
-                return
-            time.sleep(.15)
-        if not s.get("ready") or s.get("paused") or s.get("frozen"):
-            print(seat, "游戏暂停、冻结或未就绪，返程中断", flush=True)
-            return
-        players = {p["id"]: p.get("state") or {} for p in s["players"] if p["active"]}
-        host = players.get("p1", {})
-        me = players.get(seat, {})
-        if (host.get("name") != crew.HOST or me.get("name") != crew.SEATS[seat]
-                or not due(s, host) or me.get("menu") == "ReadyCheckDialog"
-                or me.get("inBed") and me.get("night")):
-            return
-        if self._daily:
-            location = me.get("location")
-            if (type(s.get("day")) is not int or crew.SEATS[seat] == crew.HOST
-                    or s.get("eventUp") or s.get("festival") or s.get("dialogue")
-                    or host.get("menu") and not _waiting_for_bed(host)):
-                return
-            if (me.get("menu") or not isinstance(location, str) or not location
-                    or location.startswith(("Mine", "UndergroundMine", "SkullCave", "VolcanoDungeon", "QuarryMine"))):
-                return
-            if any(p.get("dialogue") or p.get("minigame") or p.get("night") or not p.get("ready", True)
-                   or p.get("day", day) != day for p in (host, me)):
-                return
-            # 桥接侧的许可和小游戏状态由调用方复核。检查期间也可能切日或停止。
-            if self._authorized is not None and self._authorized(seat, day) is not True:
-                return
-            if self._closed or self._day != day or crew.STOP.exists():
-                return
-        return me
+    def _return_home(self, seat, expected):
+        day = expected["day"]
 
-    def _think(self, seat, day, text):
-        result, ok = crew.call(seat, "think", text=text)
-        if not ok:
-            print(seat, "夜间任务说明未被接受，已停止本席返程", result[:240], flush=True)
-            return
-        return self._current(seat, day)
+        def stopped():
+            return self._closed or self._day != day or crew.STOP.exists()
 
-    def _return_home(self, seat, day, summary):
         try:
-            me = self._current(seat, day)
-            if not me:
+            if stopped():
                 return
-            location = me.get("location") or ""
-            if location and not me.get("inBed") and location != "Home" and not location.startswith("Cabin"):
-                if self._allowed is not None:
-                    me = self._think(seat, day, "The workday is over. I will return to my cabin for the night.")
-                    if not me or me.get("location") != location or me.get("inBed"):
-                        return
-                text, ok = crew.call(seat, "travel_to", location="Home", reason="Return to my cabin for the night")
-                if not ok:
-                    if self._allowed is not None:
-                        print(seat, "回小屋受阻，已停止本席返程", text[:240], flush=True)
-                        return
-                    print(seat, "回小屋受阻，改由睡觉指令寻路", text[:240], flush=True)
-                me = self._current(seat, day, arriving=self._daily)
-                if not me:
-                    return
-
-            # StardewMCP 0.8 的 journal 是即时工具，不消耗 go_to_bed 所需的任务说明。
-            if self._allowed is not None:
-                me = self._think(seat, day, "It is time to rest. I will record today's work before going to bed.")
-                if not me:
-                    return
-
-            # 日记必须晚于今天的最后一次行动。只更新今日计划，保留周、季计划。
-            where = me.get("location") or "未知地点"
-            activity = summary or "我收到了收工提醒"
-            text, ok = crew.call(seat, "journal",
-                                 diary=f"农场第 {day} 天，{activity}。当前位置是 {where}，接下来准备睡觉。",
-                                 lessons="睡前先确认自己的位置，给返程留出时间。",
-                                 plan="## Today\n醒来后等房主求助，接单前确认地点。")
-            if not ok:
-                print(seat, "日记未写入，无法请求睡觉", text[:240], flush=True)
+            permitted = self._authorized is None or self._authorized(seat, day) is True
+            if stopped():
                 return
-            if self._current(seat, day):
-                text, ok = crew.call(seat, "go_to_bed", reason="Sleep in my bed and wait for the others")
-                if not ok:
-                    print(seat, "睡觉受阻", text[:240], flush=True)
+            client = Gateway(read=self._read)
+            view = client.view(seat)
+            world = view.get("world") or {}
+            if (stopped() or type(view.get("day")) is not int or view.get("paused") is not False
+                    or view.get("seatConflict") or view.get("active") or view.get("sleep") not in ("awake","in_bed")
+                    or any(view.get(k) != expected.get(k) for k in
+                           ("day","farmer","manual","routine","session","screen","name","map","nextSeq"))
+                    or any((view.get("teamManual") or {}).get(s, 0) != n for s,n in (expected["team"] or {}).items())
+                    or any(world.get(k) != expected["world"].get(k) for k in ("home","bed"))):
+                return
+            if (view.get("hostNight") or {}).get("due") is not True or not _eligible(view):
+                # 续签或临时菜单赶在复核时出现。只归还尚未调用 submit 的当日预占。
+                with self._lock:
+                    if not stopped():
+                        self._sent.discard(seat)
+                return
+            if not permitted:
+                return
+            job = client.submit(seat, "bedtime", world["bed"], expected=view, destination=world["home"],
+                                team=expected["team"])
+            result = client.wait(job, timeout=155, stop=stopped)
         except (OSError, HTTPException, RuntimeError, ValueError, KeyError, TypeError) as exc:
-            print(seat, "夜间返程中断", str(exc), flush=True)
+            result = dict(status="unknown", reason=str(exc))
+        with self._lock:
+            if self._day != day or self._closed:
+                return
+            self.results[seat] = result
+            if (self._on_goodnight is not None and expected["late"]
+                    and result.get("status") == "completed" and result.get("outcome") == "done"
+                    and (view.get("hostNight") or {}).get("waiting") is False
+                    and type(expected.get("nextSeq")) is int):
+                self._beds[seat] = _binding(expected, advance=1)
+            summary = self._summaries.get(seat) or "收到收工提醒"
+            self.notes[seat] = f"农场第 {day+1} 天，{summary}。"
+            if result["status"] != "completed":
+                print(seat, "尚未核实就寝，请查看本席。", result.get("reason", ""), flush=True)

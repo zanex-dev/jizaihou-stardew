@@ -45,6 +45,14 @@ public sealed class JrpServer
         return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
+    private static bool IsRootQuery(JsonElement request)
+    {
+        if (!request.TryGetProperty("params", out var args)) return true;
+        if (args.ValueKind != JsonValueKind.Object) return false;
+        if (!args.TryGetProperty("path", out var path) && !args.TryGetProperty("address", out path)) return true;
+        return path.ValueKind == JsonValueKind.String && path.GetString() == ".";
+    }
+
     private string Reply(string line)
     {
         using var request = JsonDocument.Parse(line);
@@ -59,10 +67,11 @@ public sealed class JrpServer
                 return JsonSerializer.Serialize(new { jsonrpc, id, result = new {
                     protocol = "JRP", version = "1.1", slot_id = Slot, app_name = "StardewBridge",
                     rev, access_mode = "inspect_only", inspect_only = true, auth_required = false,
+                    capabilities = new { root_kind = "snapshot", path_mode = "root", rev_scope = "publish" },
                     methods = new[] { "jrp.handshake", "jrp.inspect" }
                 } });
             case "jrp.inspect":
-                if (root.GetProperty("params").TryGetProperty("path", out var path) && path.GetString() != ".")
+                if (!IsRootQuery(root))
                     return JsonSerializer.Serialize(new { jsonrpc, id, error = new { code = -32602, message = "Use path ." } });
                 return JsonSerializer.Serialize(new { jsonrpc, id, result = new {
                     slot_id = Slot, rev, path = ".", value = frame.Value

@@ -9,13 +9,14 @@ using Stock = StardewValley.Object;
 
 namespace StardewBridge;
 
-// 房主单独指定的农场物资箱。只读这一只箱子，存取仍由当前助手走原版箱子菜单。
+// 房主单独指定的农场物资箱。房主与本地副屏各自持有物品实例，标记不能跨屏替用。
 internal sealed class Depot
 {
     private readonly Farm farm;
     private readonly Chest chest;
     private readonly int x, y;
     private readonly string stamp = Guid.NewGuid().ToString("N");
+    private (string Id,long Count)? pending;
     private static readonly Point[] Sides = { new(0,-1),new(1,0),new(0,1),new(-1,0) };
     private const CollisionMask Obstacles = CollisionMask.Objects | CollisionMask.Buildings |
         CollisionMask.Furniture | CollisionMask.Characters | CollisionMask.TerrainFeatures | CollisionMask.LocationSpecific;
@@ -30,13 +31,15 @@ internal sealed class Depot
 
     public string Where => $"农场 ({x},{y})";
 
+    internal static bool Ordinary(Chest c, GameLocation map, Vector2 tile) =>
+        c!=null && c.GetType()==typeof(Chest) && c.Location==map && c.TileLocation==tile &&
+        c.playerChest.Value && !c.fridge.Value && !c.giftbox.Value && c.GlobalInventoryId==null &&
+        c.SpecialChestType==Chest.SpecialChestTypes.None && c.QualifiedItemId is "(BC)130" or "(BC)232";
+
     private static Chest Find(Farm map, int x, int y)
     {
         var tile = new Vector2(x,y);
-        return map.Objects.TryGetValue(tile,out var item) && item is Chest c && c.GetType()==typeof(Chest) &&
-            c.Location==map && c.TileLocation==tile && c.playerChest.Value && !c.fridge.Value && !c.giftbox.Value &&
-            c.GlobalInventoryId==null && c.SpecialChestType==Chest.SpecialChestTypes.None &&
-            c.QualifiedItemId is "(BC)130" or "(BC)232" ? c : null;
+        return map.Objects.TryGetValue(tile,out var item) && item is Chest c && Ordinary(c,map,tile) ? c : null;
     }
 
     public static Depot Select(int x, int y)
@@ -60,15 +63,40 @@ internal sealed class Depot
     public bool Valid() => Context.IsWorldReady && Context.IsMainPlayer && Game1.getFarm()==farm &&
         farm.NameOrUniqueName=="Farm" && ReferenceEquals(Find(farm,x,y),chest);
 
+    // 副屏在持锁前后都从仍生效的房主授权取原箱。当前分屏的 getFarm() 可能是另一副本。
+    internal Chest Authorized(string grant,int tileX,int tileY)
+    {
+        return grant==stamp && x==tileX && y==tileY && farm.NameOrUniqueName=="Farm" &&
+            ReferenceEquals(Find(farm,x,y),chest) && Synced() ? chest : null;
+    }
+
+    private bool Synced()
+    {
+        // 另一席和房主可能同时还持有旧库存。先等房主看到上一笔普通物资的实际余量。
+        if (pending is { } last)
+        {
+            long count=0;
+            foreach (var item in chest.Items)
+                if (item?.QualifiedItemId==last.Id && item.Quality==0) count+=item.Stack;
+            if (count!=last.Count) return false;
+            pending=null;
+        }
+        return true;
+    }
+
+    internal void AwaitStock(string id,long count) => pending=(id,count);
+
     // 物品身份只跟随本地对象，换成同 ID、同数量的另一堆也不复用旧确认。不写入 modData。
     private sealed class Identity { public readonly string Id = Guid.NewGuid().ToString("N"); }
     private static readonly ConditionalWeakTable<Item,Identity> identities = new();
     internal static string Stamp(Item item) => identities.GetValue(item, _ => new Identity()).Id;
 
     // 仅表示普通堆叠。具体允许存放、取用或消耗的 ID 还须按各玩法分别核对。
-    internal static bool Safe(Item item)
+    internal static bool Safe(Item item) => item?.Quality==0 && Plain(item);
+
+    internal static bool Plain(Item item)
     {
-        if (item is not Stock o || o.GetType()!=typeof(Stock) || o.Quality!=0 || o.Stack<=0 ||
+        if (item is not Stock o || o.GetType()!=typeof(Stock) || o.Quality is not (0 or 1 or 2 or 4) || o.Stack<=0 ||
             o.IsRecipe || o.specialItem || o.questItem.Value || !string.IsNullOrEmpty(o.questId.Value) ||
             !string.IsNullOrEmpty(o.orderData.Value) || o.heldObject.Value!=null || o.preserve.Value!=null ||
             o.modData.Any()) return false;
@@ -81,7 +109,10 @@ internal sealed class Depot
 
     internal static object ItemView(Item item, int slot) => new {
         slot, id=item.QualifiedItemId, name=item.Name, displayName=item.DisplayName,
-        quality=item.Quality, count=item.Stack, safe=Safe(item), stamp=Stamp(item)
+        type=item.GetType().FullName, objectItem=item is Stock, quality=item.Quality, count=item.Stack,
+        maxStack=item.maximumStackSize(),
+        plain=Plain(item) && !item.isLostItem && string.IsNullOrEmpty(item.SetFlagOnPickup),
+        safe=Safe(item), stamp=Stamp(item)
     };
 
     internal static object Supply(Item item, int slot, int? limit=null)
@@ -118,7 +149,7 @@ internal sealed class Depot
             items.Add(ItemView(item,slot));
             if (Safe(item)) stock[item.QualifiedItemId]=stock.GetValueOrDefault(item.QualifiedItemId)+item.Stack;
         }
-        return new {stamp,map=farm.NameOrUniqueName,x,y,stand,stands,locked=chest.GetMutex().IsLocked(),
+        return new {stamp,map=farm.NameOrUniqueName,x,y,stand,stands,locked=chest.GetMutex().IsLocked(),syncing=!Synced(),
             capacity,space=Math.Max(0,capacity-used),items,stock};
     }
 }

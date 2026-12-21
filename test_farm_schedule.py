@@ -65,6 +65,14 @@ class ScheduleTest(TestCase):
         ]
         self.assertEqual(self.schedule(crops, relay=True), {"p2": [], "p3": [], "p4": []})
 
+    def test_relay_keeps_the_only_worker_who_can_reach_the_far_tile(self):
+        self.workers["p2"] = worker(water=0)
+        self.workers["p3"] = dict(worker(x=1), region=(set(), {(1,1),(5,5)}, {}))
+        self.workers["p4"] = dict(worker(x=10), region=(set(), {(1,1)}, {}))
+        result = self.schedule([crop(1,1,water=True), crop(5,5,water=True)], limit=1, relay=True)
+        self.assertEqual(result["p3"][0]["tile"], [5,5])
+        self.assertEqual(result["p4"][0]["tile"], [1,1])
+
     def test_limits_bag_tools_and_energy_reserve(self):
         crops = [
             crop(1, 2, harvest=True, water=True),

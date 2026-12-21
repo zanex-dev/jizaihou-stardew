@@ -4,6 +4,7 @@
 farm_seats.json
 config.json
 crew*.json
+crew-ledger.sqlite3*
 crew*.lock
 crew*.log
 crew.stop*
@@ -17,6 +18,7 @@ crew.stop*
 *.pem
 Saves/
 Mods/
+StardewBridge/Host/
 实测/
 _versions/
 __pycache__/

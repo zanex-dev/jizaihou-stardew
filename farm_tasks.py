@@ -7,78 +7,11 @@ import re
 import time
 
 import farm_crew as crew
-from farm_night import due
+from farm_gateway import Gateway
 from farm_permissions import tile
-from stardew_plugin import Stardew
 
 
 QUALITIES = {0: "normal", 1: "silver", 2: "gold", 4: "iridium"}
-
-
-def _state(seat, day=None, *, after_chest=False):
-    state, host, me = crew.check(seat, wait=False)
-    if (day is not None and day != state["day"]) or due(state, host):
-        raise RuntimeError("日期变化或已收工")
-    closing = after_chest and me.get("menu") == "ItemGrabMenu"
-    if (me.get("menu") and not closing) or me.get("dialogue") or me.get("night"):
-        raise RuntimeError(crew.menu_block(me.get("menu")) or "请先处理该席菜单、对话或睡眠")
-    return state["day"], host, me
-
-
-def _read(seat, catalog, tool, **args):
-    text, ok = crew.call(seat, tool, catalog=catalog, **args)
-    if not ok:
-        raise RuntimeError(text[:200])
-    return text
-
-
-def _inventory(seat, catalog, *, require_space=False):
-    text = _read(seat, catalog, "inventory")
-    if require_space:
-        capacity = re.search(r"inventory \((\d+)/(\d+) slots used\)", text)
-        if not capacity or int(capacity[1]) >= int(capacity[2]):
-            raise ValueError("背包已满或无法核实空位，未取物")
-    slots = {}
-    for slot, name, count, tags in re.findall(r"^  slot (\d+): (.+) x(\d+) \[([^\]]*)\]", text, re.M):
-        quality = next((q for q in tags.split(", ") if q in QUALITIES.values()), "normal")
-        slots[int(slot)] = (name, int(count), quality)
-    return slots
-
-
-def _bag(seat, catalog, day, *, after_chest=False, require_space=False, expected=None):
-    # MCP 是即时分屏读数，桥接快照可滞后一秒。物品 ID 和品质都须对得上。
-    for attempt in range(7 if after_chest or expected else 4):
-        if attempt:
-            time.sleep(0.4)
-        # 仅本次 chest 打开的菜单可以等待自行消退，不调用 close_menu。
-        if after_chest and _state(seat, day, after_chest=True)[2].get("menu"):
-            continue
-        slots = _inventory(seat, catalog, require_space=require_space)
-        snapshot = Stardew().host()
-        if not snapshot or snapshot.get("save") != crew.SAVE or snapshot.get("paused"):
-            raise RuntimeError("桥接存档不一致或已暂停")
-        bags = [bag for bag in snapshot.get("bags", []) if bag["name"] == crew.SEATS[seat]]
-        if len(bags) != 1:
-            raise RuntimeError("请检查 StardewBridge 是否已识别该席位的背包")
-        items = bags[0]["items"]
-        names = {i[k] for i in items for k in ("name", "displayName")}
-        if (sum(name in names for name, _, _ in slots.values()) == len(items)
-                and all(i["slot"] in slots and slots[i["slot"]][0] in (i["displayName"], i["name"])
-                        and slots[i["slot"]][1:] == (i["count"], QUALITIES[i["quality"]]) for i in items)):
-            if _state(seat, day, after_chest=after_chest)[2].get("menu"):
-                continue
-            bag = [dict(item, mcpName=slots[item["slot"]][0]) for item in items]
-            if not expected or expected(bag):
-                return bag
-    if after_chest or expected:
-        raise RuntimeError("菜单尚未关闭或背包余量未对上，请核实后再操作")
-    raise RuntimeError("物品槽位、品质或数量与分屏背包不符")
-
-
-def stock(seat):
-    with crew.control_lock():
-        day, _, _ = _state(seat)
-        return dict(seat=seat, items=_bag(seat, crew.list_tools(seat), day))
 
 
 def _counts(items):
@@ -105,368 +38,748 @@ def _distance(a, b):
     return max(abs(a[0] - b[0]), abs(a[1] - b[1]))
 
 
-def _adjacent(me, location, tile):
-    if (location != me["location"] or len(tile) != 2 or any(type(n) is not int or n < 0 for n in tile)
-            or _distance(me["tile"], tile) != 1):
-        raise ValueError("请明确指定接单人身边同地图的箱子")
+def _ready(view, *, original=None, observing=False, settling=False):
+    night = view.get("hostNight") or {}
+    # 仅允许核对已有完成回执的物品变化。等下一单许可仍须满足白天派工条件。
+    closed = (settling and night.get("due") is True and night.get("blocked") is False
+              and (night.get("waiting") is True and night.get("readyCheck") is True
+                   or night.get("readyCheck") is False and type(view.get("time")) is int and 2200 <= view["time"] < 2600))
+    if (crew.STOP.exists() or view.get("seatConflict") or view.get("paused") is not False
+            or view.get("menu") or view.get("dialogue") or view.get("sleep") != "awake"
+            or type(view.get("time")) is not int or night.get("day") != view["day"] or night.get("changingDay") is not False
+            or not closed and (view.get("hostMenu") == "ReadyCheckDialog" or view["time"] >= 2200 or night.get("due") is not False)
+            or view.get("active") is not None
+            or not (view.get("phase") == "ready" or observing and view.get("phase") == "unavailable")):
+        raise RuntimeError("已暂停、收工或本席忙碌，请先核对菜单和控制权")
+    if original and any(view[key] != original[key] for key in
+                        ("save", "session", "day", "routine", "seat", "farmer", "screen", "manual", "map")):
+        raise RuntimeError("存档、本席、日期、地图或授权已变化")
+    return view
 
 
-def _outgoing(items, item_id, quality, quantity, keep):
-    key = item_id, quality
-    _reserve(items, {key: quantity}, [(item_id, quality, keep)])
-    stack = min((i for i in items if (i["id"], QUALITIES[i["quality"]]) == key), key=lambda i: i["slot"])
-    label = stack["mcpName"].strip().casefold()
-    if label in ("", "everything", "all") or any(
-            i["id"] != item_id and label in (i["name"].casefold(), i["mcpName"].casefold()) for i in items):
-        raise ValueError("物品名称有歧义，未操作")
-    return stack
+def _resume(client, original):
+    deadline = time.monotonic()+3
+    while True:
+        view = _ready(client.view(original["seat"]), original=original, observing=True)
+        if view["phase"] == "ready":
+            return view
+        if time.monotonic() >= deadline:
+            raise RuntimeError("本席尚未重新获得下一单许可")
+        time.sleep(.1)
 
 
-def _receipt(seat, catalog, day, before, text, verified, item_id, quality, change, *, chest=False, item=None):
-    """取物前箱子仅提供全名。背包必须只增减指定品质与份数，取物后才能确认 ID。"""
-    old = _counts(before)
+def _after(client, original, proof):
+    # 结单帧会先发布已核实的结果，下一帧才可能发放下一单许可。
+    view = _ready(client.view(original["seat"]), original=original, observing=True, settling=True)
+    if view["sample"] < proof["afterSample"] or view["sample"] <= original["sample"]:
+        raise RuntimeError("尚未读到动作后的本席状态")
+    return view
 
-    def expected(bag):
-        delta = _counts(bag)
-        delta.subtract(old)
-        if item_id:
-            return delta == Counter({(item_id, quality): change})
-        return any(i["mcpName"] == item and delta == Counter({(i["id"], quality): change}) for i in bag)
 
-    try:
-        after = _counts(_bag(seat, catalog, day, after_chest=chest, expected=expected))
-    except (RuntimeError, OSError, ValueError, KeyError, SystemExit) as exc:
-        return dict(status="unknown", seat=seat, id=item_id, quality=quality, text=text,
-                    reason=str(exc) or "存档已切换或控制已停止，请核对背包")
-    if not item_id:
-        item_id = next(iter(after - old))[0]
-    return dict(status="done" if verified else "unknown", seat=seat, id=item_id, quality=quality,
-                delta=abs(change), remaining=after[item_id, quality], text=text)
+def _items(container, *, bag):
+    rows = container.get("items")
+    capacity = container.get("capacity")
+    if not isinstance(rows, list) or type(capacity) is not int or capacity <= 0:
+        raise RuntimeError("缺少库存和槽位信息")
+    used, marks = set(), set()
+    for entry in rows:
+        if not isinstance(entry, dict):
+            raise RuntimeError("库存记录无法核实")
+        slot, q, mark = entry.get("slot"), entry.get("quality"), entry.get("stamp")
+        if (type(slot) is not int or not 0 <= slot < capacity or slot in used
+                or not isinstance(mark, str) or not mark or mark in marks
+                or not isinstance(entry.get("id"), str) or not entry["id"]
+                or type(q) is not int or q not in QUALITIES
+                or type(entry.get("count")) is not int or entry["count"] <= 0):
+            raise RuntimeError("物品槽位、实例、品质或份数无法核实")
+        used.add(slot)
+        marks.add(mark)
+    if "emptySlots" in container or bag:
+        empty = container.get("emptySlots")
+        if (not isinstance(empty, list) or any(type(i) is not int or not 0 <= i < capacity for i in empty)
+                or len(set(empty)) != len(empty) or used.intersection(empty)
+                or bag and len(used)+len(empty) != capacity
+                or type(container.get("space")) is not int or container["space"] != capacity - len(used)):
+            raise RuntimeError("物品槽位与空位不符")
+    return rows
+
+
+def inventory(view):
+    """从 Gateway.view 同一席的当前采样读取背包，包含工具和不可交易物品。"""
+    return _items(view, bag=True)
+
+
+def stock(seat):
+    with crew.control_lock():
+        view = _ready(Gateway().view(seat))
+        return dict(seat=seat, items=inventory(view), emptySlots=view["emptySlots"], space=view["space"])
+
+
+def _identity(row):
+    return row["id"], row["quality"], row["count"], row["stamp"]
+
+
+def _slots(rows):
+    return {i["slot"]: _identity(i) for i in rows}
+
+
+def _usable(row):
+    return row.get("plain") is True and (row["quality"] != 0 or row.get("safe") is True)
+
+
+def chest_at(view, tile):
+    """只选本席当前地图相邻的原版普通箱，取自 InventoryWork.Nearby。"""
+    if (not isinstance(tile, list) or len(tile) != 2 or any(type(i) is not int or i < 0 for i in tile)
+            or _distance(view["tile"], tile) != 1):
+        raise ValueError("请明确指定本席身边的箱子")
+    boxes = [box for box in view.get("chests") or [] if box["map"] == view["map"] and
+             [box["x"], box["y"]] == tile]
+    if len(boxes) != 1:
+        raise ValueError("未找到唯一的相邻普通箱")
+    box = boxes[0]
+    if box.get("locked") is not False or not box.get("stamp"):
+        raise RuntimeError("箱子正被使用或实例无法核实")
+    _items(box, bag=False)
+    return box
+
+
+def _destination(container, source, quantity, dest_slot, toolbar):
+    def eligible(i):
+        return (not toolbar or i < 12) and (dest_slot is None or dest_slot == i)
+
+    if dest_slot is not None and (type(dest_slot) is not int or dest_slot < 0):
+        raise ValueError("目标槽位无效")
+    for row in container["items"]:
+        if (eligible(row["slot"]) and row["id"] == source["id"] and row["quality"] == source["quality"]
+                and _usable(row) and type(row.get("maxStack")) is int and row["count"]+quantity <= row["maxStack"]):
+            return row["slot"], row
+    for slot in container["emptySlots"]:
+        if eligible(slot):
+            return slot, None
+    raise ValueError("没有可用的目标槽位或合堆空间")
+
+
+def _depot_move(view, box, data, taking):
+    depot = view.get("depot") or {}
+    if (depot.get("locked") is not False or depot.get("syncing") is not False or not depot.get("stamp")
+            or view["map"] != "Farm" or any(depot.get(k) != box[k] for k in ("map", "x", "y"))):
+        raise RuntimeError("补给箱授权已变化或仍在同步")
+    host = _items(depot, bag=False)
+    slot = data["slot"] if taking else data["destSlot"]
+    stock = next((i for i in host if i["slot"] == slot), None)
+    count = data["count"] if taking else data["destCount"]
+    if (data["quality"] != 0 or (taking and (data["id"] != "(O)196" or data["quantity"] > 4))
+            or _counts(host)[data["id"], "normal"] != _counts(box["items"])[data["id"], "normal"]
+            or (count == 0) != (stock is None)
+            or stock and (stock["id"] != data["id"] or stock["count"] != count or stock["safe"] is not True)):
+        raise RuntimeError("房主和本席的补给箱物品或槽位不符")
+    data.update(depot=depot["stamp"], depotItem=stock["stamp"] if stock else None)
+
+
+def _verified_move(client, view, box, data, taking, proof):
+    current = _after(client, view, proof)
+    chest = chest_at(current, [box["x"], box["y"]])
+    key = data["id"], QUALITIES[data["quality"]]
+    if (chest["stamp"] != data["chest"] or _counts(view["items"])[key] != proof["bagBefore"]
+            or _counts(box["items"])[key] != proof["chestBefore"]):
+        return False
+    bag, stored = _slots(view["items"]), _slots(box["items"])
+    source, target = (stored, bag) if taking else (bag, stored)
+    if proof["sourceAfter"] is None:
+        del source[data["slot"]]
+    else:
+        source[data["slot"]] = data["id"], data["quality"], data["count"]-data["quantity"], data["stamp"]
+    dest = proof["destAfter"]
+    target[data["destSlot"]] = data["id"], data["quality"], dest["count"], dest["stamp"]
+    return _slots(inventory(current)) == bag and _slots(chest["items"]) == stored
+
+
+def move_locked(client, view, op, tile, stack, quantity, *, dest_slot=None, team=None, stop=None):
+    """调用者持控制器锁。单笔移动一堆，补给任务必须使用 depot_take 或 depot_store。"""
+    if op not in ("take", "store", "depot_take", "depot_store") or type(quantity) is not int or quantity <= 0:
+        raise ValueError("无效的存取操作或份数")
+    _ready(view)
+    bag = inventory(view)
+    box = chest_at(view, tile)
+    taking = op in ("take", "depot_take")
+    if stack not in (box["items"] if taking else bag) or not _usable(stack) or quantity > stack["count"]:
+        raise ValueError("原堆已变化、数量不足或不允许存取")
+    slot, dest = _destination(view if taking else box, stack, quantity, dest_slot, op == "depot_take")
+    if taking and view["space"] < (2 if op == "depot_take" and not dest else 1):
+        raise ValueError("背包空位不足")
+    data = {k: stack[k] for k in ("id", "slot", "count", "stamp", "quality")}
+    data.update(chest=box["stamp"], quantity=quantity, destSlot=slot, destCount=dest["count"] if dest else 0,
+                destStamp=dest["stamp"] if dest else None)
+    if op in ("depot_take", "depot_store"):
+        _depot_move(view, box, data, taking)
+    if stop and stop():
+        raise RuntimeError("存取已撤销")
+    seat = view["seat"]
+    job = client.submit(seat, op, tile, expected=view, data=data, team=team)
+    result = client.wait(job, stop=stop)
+    proof = result.get("evidence", {})
+    receipt = dict(status=result["status"], seat=seat, id=data["id"], quality=QUALITIES[data["quality"]],
+                   request=job["request"], reason=result["reason"], evidence=proof)
+    if result["status"] == "completed":
+        receipt.update(status="unknown", reason="inventory_changed")
+        try:
+            if _verified_move(client, view, box, data, taking, proof):
+                receipt.update(status="done", reason=result["reason"], delta=quantity, remaining=proof["bagAfter"])
+        except (OSError, RuntimeError, ValueError, KeyError) as exc:
+            receipt["reason"] = str(exc)
+    return receipt
 
 
 def store(seat, item_id, quality, quantity, location, tile, keep=0):
-    """只向明确指定的相邻箱存入指定品质和份数，不从箱中取物。"""
     with crew.control_lock():
-        day, _, me = _state(seat)
-        _adjacent(me, location, tile)
-        catalog = crew.list_tools(seat)
-        before = _bag(seat, catalog, day)
-        label = _outgoing(before, item_id, quality, quantity, keep)["mcpName"]
-        _adjacent(_state(seat, day)[2], location, tile)
-        text, ok = crew.call(seat, "chest", catalog=catalog, x=tile[0], y=tile[1], action="store",
-                             item=label, quality=quality, quantity=quantity, reason="Store selected supplies")
-        verified = (ok and text.startswith(f"Stored {quantity}x {label} ({quality}) in ")
-                    and f" at ({tile[0]},{tile[1]})." in text)
-        return _receipt(seat, catalog, day, before, text, verified, item_id, quality, -quantity, chest=True)
+        client = Gateway()
+        view = _ready(client.view(seat))
+        if location != view["map"]:
+            raise ValueError("箱子与本席不在同一地图")
+        rows = inventory(view)
+        _reserve(rows, {(item_id, quality): quantity}, [(item_id, quality, keep)])
+        source = next((i for i in rows if i["id"] == item_id and QUALITIES[i["quality"]] == quality
+                       and i["count"] >= quantity and _usable(i)), None)
+        if not source:
+            raise ValueError("未找到可单笔存入的安全物品堆")
+        return move_locked(client, view, "store", tile, source, quantity)
 
 
-def _ship_once(seat, catalog, day, before, item_id, quality, quantity, label):
-    text, ok = crew.call(seat, "ship", catalog=catalog, item=label, quantity=quantity,
-                         reason="Ship confirmed supplies")
-    if text.startswith("[no_path] Can't reach the shipping bin:") and _bag(seat,catalog,day)==before:
-        return dict(status="blocked", seat=seat, id=item_id, quality=quality, text=text, delta=0)
-    verified = ok and text.startswith(f"Shipped {quantity}x {label} (worth about ")
-    return _receipt(seat, catalog, day, before, text, verified, item_id, quality, -quantity)
+def take(seat, item, quality, quantity, location, tile):
+    if (not item or item != item.strip() or quality not in QUALITIES.values()
+            or type(quantity) is not int or quantity <= 0):
+        raise ValueError("请指定完整显示名、品质和正整数份数")
+    with crew.control_lock():
+        client = Gateway()
+        view = _ready(client.view(seat))
+        if location != view["map"]:
+            raise ValueError("箱子与本席不在同一地图")
+        box = chest_at(view, tile)
+        rows = [i for i in box["items"] if i["displayName"] == item and QUALITIES[i["quality"]] == quality]
+        if len(rows) != 1:
+            raise ValueError("未找到唯一匹配显示名和品质的箱内物品")
+        return move_locked(client, view, "take", tile, rows[0], quantity)
 
 
-def ship_locked(seat, item_id, quantity, *, keep, day, catalog, stamp, local_stamp, authorized):
-    """农活只用本席原版出货菜单。走路和投放分开，未知结果绝不重发。"""
+def _stop_walk(seat, session, request):
     import farm_actions
-    from farm_life import PRODUCE
+    # 出发回执可能先于停止按钮发布。按钮和正在走路的请求必须同时指向本单。
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        live = farm_actions.list_actions(seat)
+        if (live["session"] != session or live.get("shipping") is not True or live.get("activeRequest") != request
+                or (live.get("receipt") or {}).get("request") != request):
+            return
+        button = next((b for b in live["buttons"] if b["op"] == "play.stop" and b.get("target") == request), None)
+        if button:
+            farm_actions.submit(seat, button["id"])
+            return
+        time.sleep(.1)
 
-    def check():
-        if authorized() is not True or _state(seat, day)[2]["location"] != "Farm":
-            raise RuntimeError("出货授权已变化，请核对本席和背包。")
+
+def _ship(client, original, stack, quantity, *, authorized, daily, team=None):
+    import farm_actions
+
+    seat, session = original["seat"], original["session"]
+    before = _slots(inventory(original))
+    slot, quality = stack["slot"], stack["quality"]
+    lot = {k: stack[k] for k in ("id", "slot", "quality", "stamp", "count")}
+    receipt = dict(status="unknown", seat=seat, id=stack["id"], quality=QUALITIES[quality], delta=0)
+
+    def check(*, walking=False):
+        if authorized() is not True:
+            raise RuntimeError("出货授权已变化，已停止")
+        return _ready(client.view(seat), original=original, observing=walking)
+
+    def options(*, walk=None, last=None):
+        deadline = time.monotonic() + (95 if walk else 4)
+        while True:
+            current = check(walking=bool(walk))
+            view = farm_actions.list_actions(seat)
+            if (view["session"] != session or view.get("map") != "Farm" or view.get("focused") is not True
+                    or view.get("paused") or view.get("menu") or view.get("minigame") or view.get("festival")
+                    or _slots(inventory(current)) != before):
+                raise RuntimeError("出货途中场景或背包变化，未投放")
+            order = view.get("receipt") or {}
+            if (walk or last) and order.get("request") != (walk or last):
+                raise RuntimeError("本次出货已被其他操作替换")
+            if view.get("busy"):
+                if not walk or not view.get("shipping") or view.get("activeRequest") != walk:
+                    raise RuntimeError("本席正在执行其他操作")
+            else:
+                if walk:
+                    if order.get("op") != "ship.walk":
+                        raise RuntimeError("行走回执不符")
+                    if order["phase"] == "blocked" and order["reason"] == "no_path":
+                        return None
+                    if order["phase"] != "completed" or order["reason"] != "arrived":
+                        raise RuntimeError("到达出货箱未核实")
+                panel = view["panels"].get("ship") or {}
+                # 按钮刚执行的那一帧会清空按钮，面板仍可能是投放前的余量。
+                if panel.get("lots") and view.get("buttons"):
+                    matches = [r for r in panel["lots"] if all(r.get(k) == v and type(r[k]) is type(v)
+                                                                for k, v in lot.items())]
+                    if len(matches) != 1 or daily and matches[0].get("daily") is not True:
+                        raise RuntimeError("本席出货堆叠或日程授权不符")
+                    adjacent = panel.get("adjacent")
+                    if (adjacent is True and current["phase"] == "ready"
+                            and any(b["op"] == "ship.send" for b in view["buttons"])):
+                        return view
+                    if adjacent is False and not walk and not last and any(b["op"] == "ship.walk" for b in view["buttons"]):
+                        return view
+            if time.monotonic() >= deadline:
+                raise RuntimeError("未确认本席位置和可用出货按钮")
+            time.sleep(.15)
 
     def press(view, op, shipment=None):
-        buttons = [b for b in view["buttons"] if b["op"] == op and b["confirm"] is True
-                   and b.get("shipment") == shipment]
-        if len(buttons) != 1:
-            raise RuntimeError("未找到唯一的本席出货操作，请重新核对。")
-        check()
-        return farm_actions.submit(seat, buttons[0]["id"], confirmed=True)
+        rows = [b for b in view["buttons"] if b["op"] == op and b["confirm"] is True
+                and b.get("shipment") == shipment and (shipment is None or
+                all(type(b["shipment"][k]) is int for k in ("slot", "quality", "count", "quantity")))]
+        if len(rows) != 1:
+            raise RuntimeError("未找到唯一的本席出货操作")
+        current = check()
+        if _slots(inventory(current)) != before:
+            raise RuntimeError("选定的物品或背包已变化")
+        answer = farm_actions.submit(seat, rows[0]["id"], confirmed=True, team=team)
+        receipt["request"] = answer["request"]
+        if answer.get("op") != op or not answer.get("request"):
+            raise RuntimeError("本次出货回执不符")
+        return answer, current["sample"]
 
-    def ready(session, *, walking=None, last=None):
-        # 副屏可能尚在收工具，或刚返回上一笔回执，还没发布下一组按钮。这里只读等候。
-        deadline = time.monotonic() + (95 if walking else 4)
-        while True:
-            check()
-            view = farm_actions.list_actions(seat)
-            if view["session"] != session or view.get("map") != "Farm" or not view.get("focused"):
-                raise RuntimeError("出货场景变化，已停止。")
-            if (walking or last) and (view.get("receipt") or {}).get("request") != (walking or last):
-                raise RuntimeError("出货被其他操作替换。")
-            if view.get("busy"):
-                if not walking or not view.get("shipping"):
-                    raise RuntimeError("本席已在执行其他操作。")
-            else:
-                if walking and view.get("stopped") == "无路到出货箱":
-                    return None
-                if walking and view.get("stopped") != "已到出货箱旁":
-                    raise RuntimeError(view.get("stopped") or "出货行走未核实。")
-                panel = view["panels"].get("ship") or {}
-                if panel.get("adjacent"):
-                    if any(b["op"] == "ship.send" for b in view["buttons"]):
-                        return view
-                elif not last and not walking and any(b["op"] == "ship.walk" for b in view["buttons"]):
-                    return view
-            if time.monotonic() >= deadline:
-                raise RuntimeError("未确认出货箱或本席按钮。")
-            time.sleep(.2)
-
-    def approach(session):
-        view = ready(session)
+    def approach(view):
         if view["panels"]["ship"]["adjacent"]:
             return view
-        reply = press(view, "ship.walk")
-        if reply["result"] == "无路到出货箱":
+        answer, _ = press(view, "ship.walk")
+        if answer["phase"] == "blocked" and answer["reason"] == "no_path":
+            if _slots(inventory(check())) != before:
+                raise RuntimeError("行走中背包发生变化")
             return None
-        if reply["result"] != "已开始走向出货箱":
-            raise RuntimeError(reply["result"])
-        request = reply["request"]
+        if (answer["phase"], answer["reason"]) not in (("started", "walking"), ("completed", "arrived")):
+            raise RuntimeError("出货行走未受理")
+        request = answer["request"]
         try:
-            result = ready(session, walking=request)
+            result = options(walk=request)
             request = None
             return result
         finally:
-            # 只停本次走路。首个回执与停止按钮可能相隔一个刷新周期。
             if request:
-                for _ in range(8):
-                    now = farm_actions.list_actions(seat)
-                    if (now["session"] != session or not now.get("shipping")
-                            or (now.get("receipt") or {}).get("request") != request):
-                        break
-                    stop = next((b for b in now["buttons"] if b["op"] == "play.stop"), None)
-                    if stop:
-                        farm_actions.submit(seat, stop["id"])
-                        break
-                    time.sleep(.2)
+                _stop_walk(seat, session, request)
 
+    client.ensure_clear(original)
+    view = options()
     try:
-        if type(day) is not int or not stamp or not local_stamp or item_id not in PRODUCE:
-            raise RuntimeError("未核实农场、日期或作物。")
-        check()
-        before = _bag(seat, catalog, day)
-        stack = _outgoing(before, item_id, "normal", quantity, keep)
-        if (stack.get("safe") is not True or stack.get("stamp") != stamp or stack["count"] != keep+quantity
-                or sum(i["id"] == item_id for i in before) != 1):
-            raise RuntimeError("作物不是已确认的唯一普通堆叠，停止出货。")
-        session = farm_actions.list_actions(seat)["session"]
-        view = approach(session)
-        check()
-        if _bag(seat, catalog, day) != before:
-            raise RuntimeError("出货途中背包变化，未投放。")
+        view = approach(view)
         if view is None:
-            return 0
-        # 原版左键交整堆，右键交一份。与此前库存合堆时，每一份都重验身份和余量。
-        remaining = quantity
-        while remaining:
-            count = keep + remaining
-            n = 1 if keep else remaining
-            expected = dict(id=item_id, slot=stack["slot"], stamp=local_stamp, count=count, quantity=n)
-            receipt = press(view, "ship.send", expected)
-            if receipt["result"] != f"已核实出货 ×{n}":
-                raise RuntimeError(receipt["result"])
-            check()
-            after = [dict(i, count=count-n) if i is stack else i for i in before if i is not stack or count>n]
-            _bag(seat, catalog, day, expected=lambda bag: bag == after)
-            remaining -= n
-            if remaining:
-                view = ready(session, last=receipt["request"])
-        return quantity
+            return dict(receipt, status="blocked", reason="no_path")
+        while receipt["delta"] < quantity:
+            # 原版只允许左键交整堆或右键交一份。每一份都要重新确认。
+            remaining = quantity - receipt["delta"]
+            n = remaining if remaining == lot["count"] else 1
+            answer, sample = press(view, "ship.send", dict(lot, quantity=n))
+            if (answer["phase"] != "completed" or answer["reason"] != "shipped"
+                    or type(answer.get("quantity")) is not int or answer["quantity"] != n):
+                raise RuntimeError("本次投放数量未确认，请核对出货箱")
+            after = before.copy()
+            lot["count"] -= n
+            if lot["count"]:
+                after[slot] = lot["id"], quality, lot["count"], lot["stamp"]
+            else:
+                del after[slot]
+            deadline = time.monotonic() + 4
+            while True:
+                current = check()
+                seen = _slots(inventory(current))
+                if current["sample"] > sample and seen == after:
+                    break
+                if seen != before or time.monotonic() >= deadline:
+                    raise RuntimeError("投放后背包余量或实例未核实，请勿重发")
+                time.sleep(.15)
+            before = after
+            receipt["delta"] += n
+            if receipt["delta"] < quantity:
+                view = options(last=answer["request"])
+        return dict(receipt, status="done", remaining=lot["count"])
+    except (OSError, RuntimeError, ValueError, KeyError) as exc:
+        return dict(receipt, reason=str(exc))
+
+
+def _ship_stack(view, item_id, quality, quantity, keep):
+    if view["map"] != "Farm":
+        raise ValueError("出货须先到 Farm")
+    rows = inventory(view)
+    _reserve(rows, {(item_id, quality): quantity}, [(item_id, quality, keep)])
+    stacks = [i for i in rows if i["id"] == item_id]
+    if len(stacks) != 1 or not _usable(stacks[0]):
+        raise ValueError("未核实唯一的安全出货堆叠，请先分开物品")
+    return stacks[0]
+
+
+def ship_locked(seat, item_id, quantity, *, keep, day, local_stamp, authorized, team=None):
+    """限日程本席确认的普通收成，控制器持锁并持续复核整队授权。"""
+    from farm_life import PRODUCE
+    try:
+        if (type(day) is not int or not local_stamp
+                or item_id not in PRODUCE or authorized() is not True):
+            raise RuntimeError("农场日期、作物或出货授权未核实")
+        client = Gateway()
+        view = _ready(client.view(seat))
+        stack = _ship_stack(view, item_id, "normal", quantity, keep)
+        if (view["day"] != day or stack["stamp"] != local_stamp or stack["count"] != keep+quantity
+                or stack.get("safe") is not True):
+            raise RuntimeError("收获堆叠或日期变化，停止出货")
+        result = _ship(client, view, stack, quantity, authorized=authorized, daily=True, team=team)
+        if result["status"] == "done" or result["status"] == "blocked" and result["reason"] == "no_path":
+            return result["delta"]
+        raise RuntimeError(result["reason"])
     except (SystemExit, OSError, ValueError, KeyError) as exc:
         raise RuntimeError("出货停止，未重试，请核对存档和物品。" + str(exc)) from exc
 
 
 def ship(seat, item_id, quality, quantity, *, keep, confirm=False):
-    """按指定 ID 和品质出货。上游只取同名首堆，且没有品质参数。"""
     if confirm is not True:
         raise ValueError("出货须明确确认 --confirm")
     with crew.control_lock():
-        day, _, me = _state(seat)
-        if me["location"] != "Farm":
-            raise ValueError("出货须先到 Farm")
-        catalog = crew.list_tools(seat)
-        before = _bag(seat, catalog, day)
-        stack = _outgoing(before, item_id, quality, quantity, keep)
-        if any(i["id"] == item_id and i["quality"] != stack["quality"] for i in before):
-            raise ValueError("出货无法区分同种物品的混合品质，请先分开")
-        if stack["count"] < quantity:
-            raise ValueError("出货只取第一堆，首堆份数不足")
-        if _state(seat, day)[2]["location"] != "Farm":
-            raise RuntimeError("已离开 Farm，停止出货")
-        return _ship_once(seat, catalog, day, before, item_id, quality, quantity, stack["mcpName"])
+        client = Gateway()
+        view = _ready(client.view(seat))
+        stack = _ship_stack(view, item_id, quality, quantity, keep)
+        return _ship(client, view, stack, quantity, authorized=lambda:True, daily=False)
 
 
-def take(seat, item, quality, quantity, location, tile):
-    """只取明确指定的相邻普通箱中，显示全名、品质和数量均已核实的物品。"""
-    if (not item or item != item.strip() or item.casefold() in ("everything", "all")
-            or quality not in QUALITIES.values() or type(quantity) is not int or quantity <= 0):
-        raise ValueError("请明确指定物品显示全名、品质和正整数份数")
-    with crew.control_lock():
-        day, _, me = _state(seat)
-        _adjacent(me, location, tile)
-        catalog = crew.list_tools(seat)
-        before = _bag(seat, catalog, day, require_space=True)
-        spot = f"({tile[0]},{tile[1]})"
-        view = _read(seat, catalog, "look")
-        if not any(line.startswith("  O Chest (") and spot in line.rpartition(": ")[2].split()
-                   for line in view.splitlines()):
-            raise ValueError("目标格未发现普通箱子")
-        # list 会开关一次箱子，紧接着再开箱可能失败。all 直接读取清单，只有 take 开箱。
-        report = _read(seat, catalog, "chest", action="all", reason="Check selected supplies")
-        rows = re.findall(r"^- chest(?: \([^\r\n]*?\))? at " + re.escape(f"{location} {spot}: ")
-                          + r"([^\r\n]+)", report, re.M)
-        label = item if quality == "normal" else f"{item} ({quality})"
-        amounts = [int(n) for row in rows for part in row.split(", ")
-                   for n, _, name in [part.partition(" ")] if n.isdecimal() and name == label]
-        if len(rows) != 1 or len(amounts) != 1 or amounts[0] < quantity:
-            raise ValueError("未能核实普通箱子或指定品质、份数，请使用箱内物品显示全名")
-        _adjacent(_state(seat, day)[2], location, tile)
-        text, ok = crew.call(seat, "chest", catalog=catalog, action="take", x=tile[0], y=tile[1],
-                             item=item, quality=quality, quantity=quantity, reason="Take selected supplies")
-        verified = (ok and text.startswith(f"Took {quantity}x {item} ({quality}) from ")
-                    and f" at {spot}." in text)
-        return _receipt(seat, catalog, day, before, text, verified, None, quality, quantity, chest=True, item=item)
+def _options(view, key):
+    rows = (view.get("options") or {}).get(key)
+    if not isinstance(rows, list):
+        raise RuntimeError("缺少本席当前可用操作")
+    return rows
+
+
+def _bag_changed(before, after, changes):
+    counts = _counts(inventory(after))
+    counts.subtract(_counts(inventory(before)))
+    return counts == changes
 
 
 def craft(seat, recipe=None, quantity=1, keep=()):
     with crew.control_lock():
-        day, _, _ = _state(seat)
-        catalog = crew.list_tools(seat)
-        recipes = _read(seat, catalog, "craft")
-        if not recipe:
-            return dict(seat=seat, text=recipes)
-        match = re.search(r"^  " + re.escape(recipe) + r"(?: \(makes (\d+)\))?: (.+) \[you can craft (\d+)\]\r?$",
-                          recipes, re.M)
-        if not match or type(quantity) is not int or not 1 <= quantity <= min(99, int(match[3])):
+        client = Gateway()
+        view = _ready(client.view(seat))
+        recipes = _options(view, "recipes")
+        if recipe is None:
+            return dict(seat=seat, recipes=recipes)
+        rows = [row for row in recipes if recipe in (row["recipe"], row["label"])]
+        if (len(rows) != 1 or not rows[0].get("key") or type(quantity) is not int
+                or type(rows[0].get("available")) is not int or not 1 <= quantity <= min(99, rows[0]["available"])):
             raise ValueError("请指定当前可制作的完整配方名与可用次数")
-        before = _bag(seat, catalog, day)
+        plan, bag = rows[0], inventory(view)
+        if (not plan.get("ingredients") or not plan.get("output")
+                or type(plan.get("perCraft")) is not int or plan["perCraft"] <= 0):
+            raise ValueError("配方实耗或产量无法核实")
         needs = Counter()
-        for ingredient in match[2].split(", "):
-            amount, label = ingredient.split(" ", 1)
-            keys = {(i["id"], QUALITIES[i["quality"]]) for i in before if i["mcpName"] == label}
-            # 原生 craft 无品质参数，混合品质或类别配方不能保证消耗顺序。
-            if len(keys) != 1:
-                raise ValueError(f"{label} 的物品 ID 或品质不唯一，未消耗材料")
-            needs[keys.pop()] += int(amount) * quantity
-        _reserve(before, needs, keep)
-        _state(seat, day)
-        text, ok = crew.call(seat, "craft", catalog=catalog, recipe=recipe, quantity=quantity,
-                             reason="Make requested supplies")
-        after = _bag(seat, catalog, day)
-        spent = _counts(before) - _counts(after)
-        output = sum(i["count"] for i in after if i["mcpName"] == recipe) - sum(
-            i["count"] for i in before if i["mcpName"] == recipe)
-        verified = (ok and text.startswith(f"Crafted {quantity}x {recipe}") and spent == needs
-                    and output == quantity * int(match[1] or 1))
-        return dict(seat=seat, status="done" if verified else "unknown", produced=output, text=text)
+        for part in plan["ingredients"]:
+            ident, q = part["id"], part["quality"]
+            materials = [i for i in bag if i["id"] == ident]
+            if (type(q) is not int or q not in QUALITIES or type(part["count"]) is not int or part["count"] <= 0
+                    or ident == plan["output"] or any(i["quality"] != q or not _usable(i) for i in materials)
+                    or sum(i["count"] for i in materials) != part["stock"]):
+                raise ValueError("配方存在混合品质或实际库存不符")
+            needs[ident, QUALITIES[q]] += part["count"] * quantity
+        _reserve(bag, needs, keep)
+        data = dict(recipe=plan["recipe"], key=plan["key"], quantity=quantity)
+        job = client.submit(seat, "craft", view["tile"], expected=view, data=data)
+        result = client.wait(job)
+        proof = result.get("evidence", {})
+        receipt = dict(seat=seat, request=job["request"], status=result["status"], reason=result["reason"],
+                       evidence=proof, completed=0, produced=0)
+        # 只保留已经核实的制作次数。第二次点击失败时，第一件仍可对账。
+        count = proof.get("completed")
+        if (type(count) is not int or not 1 <= count <= quantity or proof.get("actorConfirmed") is not True
+                or result["status"] != "completed" and count == quantity
+                or type(proof.get("beforeSample")) is not int or type(proof.get("afterSample")) is not int
+                or not view["sample"] <= proof["beforeSample"] < proof["afterSample"]
+                or proof.get("recipe") != plan["recipe"] or proof.get("quantity") != quantity
+                or proof.get("output") != plan["output"] or proof.get("perCraft") != plan["perCraft"]
+                or proof.get("produced") != count*plan["perCraft"]
+                or proof.get("spent") != [dict(id=i["id"], quality=i["quality"], count=i["count"]*count)
+                                           for i in plan["ingredients"]]):
+            if result["status"] == "completed":
+                receipt.update(status="unknown", reason="recipe_changed")
+            return receipt
+        if result["status"] == "completed":
+            changes = Counter({key: -n for key, n in needs.items()})
+            changes[plan["output"], "normal"] = proof["produced"]
+            try:
+                after = _after(client, view, proof)
+                if not _bag_changed(view, after, changes):
+                    return dict(receipt, status="unknown", reason="inventory_changed")
+            except (OSError, RuntimeError, ValueError, KeyError) as exc:
+                return dict(receipt, status="unknown", reason=str(exc))
+            receipt.update(status="done")
+        return dict(receipt, completed=count, produced=proof["produced"])
 
 
 def animals(seat, action="list", name=None):
-    if action not in ("list", "pet", "feed", "collect") or (name and action != "pet"):
-        raise ValueError("只支持查看、抚摸、喂养和收取。仅抚摸可指定名字")
     with crew.control_lock():
-        day, _, me = _state(seat)
-        catalog = crew.list_tools(seat)
-        before = _read(seat, catalog, "animals", action="list")
-        if action == "list":
-            return dict(seat=seat, text=before)
-        if before.startswith("No farm animals") or (action == "collect" and me.get("energy", 0) <= 2):
-            return dict(seat=seat, status="blocked", text="尚无动物或体力不足", before=before)
-        inventory = _inventory(seat, catalog) if action == "collect" else None
-        _, _, here = _state(seat, day)
-        if here["location"] != me["location"]:
-            raise RuntimeError("已换图，请重新选择动物")
-        args = dict(action=action, reason="Care for farm animals")
-        if name:
-            args["name"] = name
-        text, ok = crew.call(seat, "animals", catalog=catalog, **args)
-        _state(seat, day)
-        after = _read(seat, catalog, "animals", action="list")
-        status = "unknown"
-        if action == "feed":
-            filled = re.match(r"Filled the troughs in .+?: (\d+)/(\d+) have hay now", text)
-            if ok and filled and before != after:
-                status = "done" if filled[1] == filled[2] else "partial"
-        else:
-            changed = before != after
+        return animals_locked(seat, action, name)
+
+
+def animals_locked(seat, action, name=None, *, team=None, stop=None, expected=None):
+    if action not in ("list", "pet", "feed", "collect") or name is not None and (action != "pet" or not name.strip()):
+        raise ValueError("只支持查看、抚摸、喂养和收取。仅抚摸可指定名字")
+    client = Gateway()
+    original = _ready(client.view(seat), original=expected)
+    offers = _options(original, "animals")
+    if action == "list":
+        return dict(seat=seat, animals=offers)
+    chosen = [r for r in offers if r["op"] == action and (name is None or name == r["name"])]
+    if name is not None and len(chosen) != 1:
+        raise ValueError("未找到唯一同名的可抚摸动物")
+    result = dict(seat=seat, status="blocked", done=0, skipped=0, attempts=[])
+    if not chosen:
+        return dict(result, reason="no_targets")
+    seen = set()
+    for row in chosen:
+        # 固定本次命令的候选，不能把后续新出现的动物或产物也收进来。
+        target = row["target"]
+        key = target.get("animalId") or (row["x"], row["y"])
+        if key in seen or row["map"] != original["map"]:
+            raise ValueError("动物重复或不在本席当前地图")
+        seen.add(key)
+    for row in chosen:
+        try:
+            if stop and stop():
+                result.update(status="cancelled", reason="stopped")
+                break
+            view = _resume(client, original)
+            if row not in _options(view, "animals") or action == "collect" and view.get("energy", 0) <= 2:
+                result["reason"] = "target_changed"
+                break
             if action == "collect":
-                slots = _inventory(seat, catalog)
-                changed = sum(n for _, n, _ in slots.values()) > sum(n for _, n, _ in inventory.values())
-            counts = re.findall(r"(?:Picked up from the floor:|Harvested|Pet) (\d+) of (\d+)", text)
-            if ok and changed and any(int(n) for n, _ in counts):
-                status = "done" if all(n == total for n, total in counts) else "partial"
-        return dict(seat=seat, status=status, text=text, after=after)
-
-
-def _move(seat, steps, gather):
-    day, host, me = _state(seat)
-    location = host["location"]
-    catalog = crew.list_tools(seat)
-    for step in range(steps):
-        _, host, me = _state(seat, day)
-        if host["location"] != location:
-            return dict(seat=seat, status="stopped", reason="房主已换图")
-        if me["location"] != location:
-            if not gather or step:
-                return dict(seat=seat, status="stopped", reason="队友与房主不在同一张地图")
-            tool, args = "travel_to", {"location": location}
-        elif _distance(host["tile"], me["tile"]) > 1:
-            tool, args = "walk_to", dict(x=host["tile"][0], y=host["tile"][1])
-        elif gather:
+                inventory(view)
+            job = client.submit(seat, action, [row["x"], row["y"]], expected=view, data=row["target"], team=team)
+        except (RuntimeError, OSError, ValueError, KeyError) as exc:
+            if not result["attempts"]:
+                raise
+            result["reason"] = str(exc)
             break
-        else:
-            time.sleep(0.5)
+        reply = client.wait(job, stop=stop)
+        attempt = dict(reply, request=job["request"], name=row.get("name"), tile=job["args"]["tile"])
+        result["attempts"].append(attempt)
+        if reply["status"] != "completed":
+            result.update(status=reply["status"], reason=reply["reason"])
+            break
+        if reply["outcome"] == "skipped":
+            result["skipped"] += 1
             continue
-        _, args = crew.validate(seat, dict(tool=tool, args=json.dumps(args)), me["location"])
-        text, ok = crew.call(seat, tool, catalog=catalog, **args)
-        if not ok:
-            return dict(seat=seat, status="blocked", reason=text)
-        time.sleep(0.5)
-    _, host, me = _state(seat, day)
-    if host["location"] != location or me["location"] != location:
-        return dict(seat=seat, status="stopped", reason="地图已变化或未到达")
-    nearby = _distance(host["tile"], me["tile"]) <= 1
-    return dict(seat=seat, status="arrived" if nearby else "blocked", location=location,
-                tile=me["tile"], host=host["tile"])
+        if action == "collect":
+            proof = reply["evidence"]
+            target = row["target"]
+            quality = QUALITIES[proof.get("qualityAfter", target["quality"])]
+            try:
+                after = _after(client, view, proof)
+                change = Counter({(target["itemId"], quality): proof["itemDelta"]})
+                if not _bag_changed(view, after, change):
+                    raise RuntimeError("采集后物品、品质或数量不符")
+            except (RuntimeError, OSError, ValueError, KeyError) as exc:
+                attempt.update(status="unknown", outcome="unknown", reason=str(exc))
+                result.update(status="unknown", reason=str(exc))
+                break
+        result["done"] += 1
+    if result["done"] + result["skipped"] == len(chosen):
+        result["status"] = "done" if result["done"] else "skipped"
+    elif result["done"] and result["status"] != "unknown":
+        result["status"] = "partial"
+    return result
+
+
+def _move(seat, steps, original, destination, *, gather=False, team=None):
+    from farm_actions import _host
+    from farm_arrival import nearby_tile
+
+    frame = None
+
+    def read():
+        nonlocal frame
+        frame = _host()
+        return frame
+
+    client = Gateway(read)
+    location = destination["map"]
+    baseline = original
+    if original["map"] != location and not gather:
+        return dict(seat=seat, status="stopped", reason="队友与房主不在同一张地图")
+
+    def changed():
+        try:
+            row = client.view(seat)
+            night = row.get("hostNight") or {}
+            return (crew.STOP.exists() or row["paused"] is not False or row["seatConflict"]
+                    or row["time"] >= 2200 or row["hostMenu"] == "ReadyCheckDialog" or frame["host"]["map"] != location
+                    or night.get("due") is not False or night.get("changingDay") is not False
+                    or any(row[k] != original[k] for k in ("day","session","routine","manual","farmer","screen"))
+                    or any(row["teamManual"].get(s, 0) != n for s, n in (team or {}).items()))
+        except (OSError, RuntimeError, ValueError, KeyError, TypeError):
+            return True
+
+    for step in range(steps):
+        view = _resume(client, baseline)
+        host = frame["host"]
+        if host["map"] != location:
+            return dict(seat=seat, status="stopped", reason="房主已换图")
+        if view["map"] == location and _distance(view["tile"], [host["x"], host["y"]]) <= 1:
+            if gather:
+                break
+            time.sleep(.5)
+            continue
+        target = destination["tile"] if gather else nearby_tile(frame, host, seat)
+        if target is None or target == [host["x"], host["y"]]:
+            return dict(seat=seat, status="blocked", reason="房主附近没有已核实的目标格")
+        travel = view["map"] != location
+        job = client.submit(seat, "travel" if travel else "walk", target, expected=view,
+                            destination=location if travel else None, team=team)
+        result = client.wait(job, timeout=150 if travel else 60, stop=changed)
+        if changed():
+            return dict(seat=seat, status="stopped", reason="房主地图或授权变化", request=job["request"])
+        if result["status"] != "completed":
+            return dict(seat=seat, status=result["status"], reason=result["reason"], request=job["request"])
+        baseline = dict(view, map=location)
+        after = _ready(client.view(seat), original=baseline, observing=True)
+        if after["sample"] <= view["sample"] or after["tile"] != target:
+            return dict(seat=seat, status="unknown", reason="实际站位未核实", request=job["request"])
+        if not gather and step+1 < steps:
+            time.sleep(.5)
+    current = _ready(client.view(seat), original=baseline, observing=True)
+    host = frame["host"]
+    if host["map"] != location or current["map"] != location:
+        return dict(seat=seat, status="stopped", reason="地图变化或未到达")
+    point = [host["x"], host["y"]]
+    nearby = _distance(point, current["tile"]) <= 1
+    return dict(seat=seat, status="arrived" if nearby else "blocked", location=location, tile=current["tile"], host=point)
 
 
 def follow(seat, steps=3):
     if type(steps) is not int or not 1 <= steps <= 120:
         raise ValueError("跟随轮数须在 1 至 120 之间")
     with crew.control_lock():
-        return _move(seat, steps, False)
+        frame = Gateway().read()
+        view = _ready(Gateway(lambda:frame).view(seat))
+        return _move(seat, steps, view, frame["host"])
 
 
 def gather(seat=None):
+    from farm_arrival import nearby_tile
+
     with crew.control_lock(), ThreadPoolExecutor(max_workers=len(crew.SEATS)) as pool:
-        targets = [seat] if seat else crew.online(crew.check(wait=False)[0])
-        jobs = {s: pool.submit(_move, s, 2, True) for s in targets}
+        frame = Gateway().read()
+        client = Gateway(lambda:frame)
+        host = frame["host"]
+        online = frame["control"]["native"]["seats"]
+        targets = [seat] if seat else [s for s in crew.SEATS if s in online]
+        if not targets:
+            raise RuntimeError("没有就绪的助手")
+        views = {s: _ready(client.view(s)) for s in targets}
+        team = {s: v["manual"] for s, v in views.items()}
+        reserved, jobs = set(), {}
+        for s, view in views.items():
+            target = nearby_tile(frame, host, s, reserved=reserved)
+            if target is not None:
+                reserved.add(tuple(target))
+            jobs[s] = pool.submit(_move, s, 1, view, dict(host, tile=target), gather=True, team=team)
         return {s: job.result() for s, job in jobs.items()}
 
 
+def _field_permit(row, action):
+    _ready(row)
+    grants, ops = row.get("grants"), row.get("capabilities")
+    token = grants.get(action) if isinstance(grants, dict) else None
+    if (row["map"] != "Farm" or not isinstance(ops, list) or action not in ops
+            or not isinstance(token, str) or not re.fullmatch("[0-9a-f]{32}", token)):
+        raise RuntimeError("本席不在农场或没有本次田间作业许可")
+
+
+def _field_sample(row):
+    updated = row.get("farmUpdated")
+    if type(updated) is not int or not 0 <= int(time.time()*1000)-updated <= 3000:
+        raise RuntimeError("责任田读数缺失或过期")
+    return updated
+
+
 def relay(seat, action, tiles):
-    """只在本次命令下交接原任务中确认未完成的格，未知回执不重做。"""
+    """只接力同一局、同一天仍待完成的原格。已跳过和未知的格都不重发。"""
+    if action not in ("water", "harvest"):
+        raise ValueError("接力仅限浇水和采收")
+    crew._check_tiles(seat, tiles)
     with crew.control_lock():
-        state = crew.check(seat, wait=False)[0]
-        day = state["day"]
-        first = crew.work_tiles(seat, action, tiles, day=day)
-        attempts = [first]
-        for other in crew.online(state):
-            if other == seat:
-                continue
-            todo = attempts[-1]["remaining"]
-            if not todo or crew.STOP.exists():
+        read = Gateway().read
+        frame = read()
+        client = Gateway(lambda: frame)
+        origin = client.view(seat)
+        _field_permit(origin, action)
+        _field_sample(origin)
+        if origin.get("plot") != list(crew.PLOTS[seat]):
+            raise RuntimeError("原责任田授权与配置不符")
+        initial = {s: client.view(s) for s in crew.SEATS if s in frame["control"]["native"]["seats"]}
+        if any(row["seatConflict"] for row in initial.values()):
+            raise RuntimeError("团队角色或分屏重复，未开始接力")
+        team = {s: row["manual"] for s, row in initial.items()}
+        identity = ("session", "day", "routine", "farmer", "screen", "manual")
+        out = dict(attempts=[], done=[], skipped=[], unknown=[], remaining=[p.copy() for p in tiles])
+        previous = None
+        for worker in (seat, *(s for s in team if s != seat)):
+            todo = out["remaining"]
+            if not todo:
                 break
-            # 每次按原责任田复核，已完成和结果不明的格都不交给下一人。
-            handoff = dict(first, remaining=todo, done=[p for a in attempts for p in a["done"]],
-                           unknown=[p for a in attempts for p in a["unknown"]])
-            attempts.append(crew.work_tiles(other, action, todo, day=day, handoff=handoff))
-        remaining = attempts[-1]["remaining"]
-        unknown = [p for a in attempts for p in a["unknown"]]
-        return dict(status="partial" if remaining or unknown else "done", attempts=attempts,
-                    done=[p for a in attempts for p in a["done"]], remaining=remaining, unknown=unknown)
+            expected, handoff = origin, None
+            if previous is not None:
+                try:
+                    stamp = previous.get("farmUpdated")
+                    if type(stamp) is not int or any(previous.get(k) != origin[k] for k in ("session", "routine")):
+                        raise RuntimeError("上一单缺少本局责任田读数")
+                    # 结单会先于新田况发布。等采样真正更新，每次等候都要重新核对整个队伍。
+                    deadline = time.monotonic()+3
+                    while True:
+                        frame = read()
+                        live = {s: client.view(s) for s in team}
+                        if any(row["seatConflict"] or any(row[k] != initial[s][k] for k in identity)
+                               for s, row in live.items()):
+                            raise RuntimeError("团队、日期或授权变化")
+                        owner = _ready(live[seat], original=origin, observing=True)
+                        if owner.get("plot") != origin["plot"]:
+                            raise RuntimeError("原责任田已变化")
+                        if _field_sample(owner) > stamp and owner["phase"] == "ready":
+                            break
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("未读到更新的责任田状态")
+                        time.sleep(.1)
+                    _field_permit(owner, action)
+                except (RuntimeError, OSError, ValueError, KeyError) as exc:
+                    out["reason"] = str(exc)
+                    break
+                expected = live[worker]
+                try:
+                    _field_permit(expected, action)
+                except RuntimeError as exc:
+                    out["attempts"].append(dict(seat=worker, action=action, status="rejected", reason=str(exc),
+                                                requests=[], done=[], skipped=[], unknown=[], remaining=todo))
+                    continue
+                handoff = dict(previous, seat=seat, remaining=todo, done=out["done"].copy(),
+                               skipped=out["skipped"].copy(), unknown=out["unknown"].copy())
+
+            result = crew.work_tiles(worker, action, todo, day=origin["day"], expected=expected, team=team, handoff=handoff)
+            parts = [*result["done"], *result["skipped"], *result["unknown"], *result["remaining"]]
+            if (result["seat"] != worker or result["action"] != action or len(parts) != len(todo)
+                    or any(parts.count(p) != 1 for p in todo)):
+                raise ValueError("接力回执必须完整覆盖本单目标，不能增删或重复")
+            out["attempts"].append(result)
+            for key in ("done", "skipped", "unknown"):
+                out[key].extend(result[key])
+            out["remaining"] = result["remaining"]
+            previous = result
+        if out["remaining"] or out["unknown"]:
+            out["status"] = "partial"
+        elif out["done"]:
+            out["status"] = "done"
+        else:
+            out.update(status="skipped", message="无需处理，完成 0 格")
+        return out
 
 
 def _keep(text):
@@ -517,7 +830,7 @@ def main(argv=None):
         parser.error(str(exc))
     print(json.dumps(result, ensure_ascii=False, indent=2))
     rows = result.values() if task == "gather" else [result]
-    return int(any(row.get("status") not in (None, "done", "arrived") for row in rows))
+    return int(any(row.get("status") not in (None, "done", "skipped", "arrived") for row in rows))
 
 
 if __name__ == "__main__":

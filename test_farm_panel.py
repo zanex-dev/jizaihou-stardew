@@ -12,11 +12,12 @@ from farm_panel import FarmPanel, order_lines, summary
 def snapshot(seat="p1"):
     return {
         "name": {"p1": "场主", "p2": "Codex", "p3": "Gemini", "p4": "阿四"}[seat],
+        "seat": seat, "session": "initial", "busy": False, "activeRequest": None,
         "save": "Sample", "map": "Beach", "time": 955, "menu": "ForgeMenu",
         "buttons": [{"id": seat + "-x", "op": "craft.start", "label": "锻造 · 火山晶石 ×10", "confirm": True}],
         "paused": False, "receipt": None, "orders": [],
         "panels": {"craft": {"slots": [{"name": "剑", "count": 1}, None], "shards": 10},
-                   "delivery": {"status": "等待收件人"}, "house": {"level": 2, "money": 9000}},
+                   "delivery": {"phase": "waiting", "status": "等待收件人"}, "house": {"level": 2, "money": 9000}},
         "baitChest": {"map": "Farm", "x": 2, "y": 3, "stock": 9, "keep": 2, "available": 7}}
 
 
@@ -59,11 +60,16 @@ class FakeBridge:
 
     def submit(self, seat, ident, confirmed=False):
         self.workers.add(threading.get_ident())
+        choice = next(row for row in self.data[seat]["buttons"] if row["id"] == ident)
         self.calls.append((seat, ident, confirmed))
         self.sending.wait(3)
         if self.stopped:
             raise RuntimeError("工单已过期")
-        return {"request": "abc", "result": "已受理一次"}
+        if choice["op"] == "play.stop":
+            return dict(request="stop-request", result="Input stopped", op="play.stop", phase="cancelled",
+                        reason="stopped", target=choice["target"], quantity=0)
+        return dict(request="abc", result="已受理一次", op=choice["op"], phase="submitted",
+                    reason="dispatched", target=None, quantity=0)
 
 
 class FakeDaily:
@@ -73,16 +79,31 @@ class FakeDaily:
         self.models = []
         self.ready = threading.Event()
         self.ready.set()
-        self.result = dict(id="save-a", day=1, text="首轮预计采收 2 格")
+        self.result = dict(id="save-a", session="today", day=0, text="首轮预计采收 2 格")
 
-    def preview(self, seats, *, limit, relay, pets, refill, sow, gold):
+    def preview(self, seats, *, limit, relay, pets, refill, sow, gold, autonomy=None, life=None, till=False,
+                pots=False, free=0, explore=False, together=False, fish_along=False, reserve_walk=False, recall=False):
+        self.recall_preview = recall
+        self.reserve_preview = reserve_walk
+        self.companion_preview = together, fish_along
+        self.explore_preview = explore
+        self.team_preview = (pots, free)
         self.workers.add(threading.get_ident())
         self.supplies.append(("preview", refill, sow, gold))
         self.previewed.append((tuple(seats), limit, relay, pets))
         self.ready.wait(2)
         return self.result
 
-    def run(self, seats, *, days, limit, relay, pets, expected, stop, report, refill, sow, gold, models=False):
+    def run(self, seats, *, days, limit, relay, pets, expected, stop, report, refill, sow, gold, models=False,
+            autonomy=None, life=None, till=False, report_event=None, pots=False, free=0, explore=False, recall=False,
+            together=False, fish_along=False, reserve_walk=False):
+        self.reserve_confirm = reserve_walk
+        self.companion_confirm = together, fish_along
+        self.explore_confirm = explore
+        self.recall_confirm = recall
+        self.team_confirm = (pots, free)
+        self.report_event = report_event
+        self.report = report
         self.supplies.append(("run", refill, sow, gold))
         self.models.append(models)
         self.workers.add(threading.get_ident())
@@ -172,6 +193,107 @@ class PanelCases(unittest.TestCase):
         self.assertNotIn(threading.get_ident(), self.api.workers)
         self.api.sending.set()
         self.spin(lambda: "已受理一次" in p.message.get())
+        self.assertIn("已受理", p.caption.cget("text"))
+        self.assertNotIn("完成", p.caption.cget("text"))
+
+    def test_button_phase_and_request_stay_together(self):
+        p = self.panel
+        frame = snapshot()
+        r = dict(request="first", op="festival.eggs", phase="started", reason="hunting", result="On it")
+        frame.update(buttons=[], receipt=r, activeRequest="first", busy=True)
+        p._incoming(copy.deepcopy(frame))
+        self.assertIn("进行中", p.caption.cget("text"))
+        frame.update(activeRequest=None, busy=False)
+        r.update(phase="completed", reason="egg_limit", quantity=2, result="Collected")
+        p._incoming(copy.deepcopy(frame))
+        self.assertIn("已完成", p.caption.cget("text"))
+        self.assertIn("Collected", p.message.get())
+        r.update(phase="started", result="Old response")
+        p._incoming(copy.deepcopy(frame))
+        self.assertIn("Collected", p.message.get())
+        r.update(request="second", phase="started", result="New hunt")
+        frame.update(activeRequest="second", busy=True)
+        p._incoming(copy.deepcopy(frame))
+        frame.update(activeRequest=None, busy=False)
+        r.update(op="trip.bus", phase="completed", result="Wrong action")
+        p._incoming(copy.deepcopy(frame))
+        self.assertNotIn("已完成", p.caption.cget("text"))
+        self.assertNotIn("Wrong action", p.message.get())
+        r.update(op="festival.eggs", phase="unknown", reason="unverified_egg", result="已完成")
+        p._incoming(copy.deepcopy(frame))
+        self.assertIn("未确认", p.caption.cget("text"))
+        self.assertNotIn("已完成", p.message.get())
+        r.update(request="first", phase="completed", result="Old response")
+        p._incoming(copy.deepcopy(frame))
+        self.assertNotIn("Old response", p.message.get())
+        self.assertFalse(self.api.calls)
+
+    def test_delayed_button_belongs_to_one_seat_and_session(self):
+        p = self.panel
+        self.api.sending.clear()
+        p.choose(p.view["buttons"][0])
+        p.confirm()
+        self.spin(lambda: bool(self.api.calls))
+        p.switch("p2")
+        self.spin(lambda: bool(p.view))
+        self.api.sending.set()
+        self.spin(lambda: not p.sending)
+        self.assertNotIn("已受理一次", p.message.get())
+        p.switch("p1")
+        self.spin(lambda: "已受理一次" in p.message.get())
+        self.api.data["p2"]["session"] = self.api.data["p1"]["session"] = "new"
+        p.switch("p2")
+        self.spin(lambda: bool(p.view))
+        p.switch("p1")
+        self.spin(lambda: bool(p.view))
+        self.assertNotIn("已受理一次", p.message.get())
+        self.assertEqual(len(self.api.calls), 1)
+
+    def test_stale_snapshot_alone_never_confirms(self):
+        p = self.panel
+        p.choose(p.view["buttons"][0])
+        p.updated -= 5
+        p.confirm()
+        self.assertIsNone(p.choice)
+        self.assertFalse(self.api.calls or p.sending)
+
+    def test_stale_stop_and_late_receipt_cannot_cross_sessions(self):
+        p = self.panel
+        self.api.sending.clear()
+        p.choose(p.view["buttons"][0])
+        p.confirm()
+        self.spin(lambda: bool(self.api.calls))
+        self.api.data["p2"]["session"] = self.api.data["p1"]["session"] = "other"
+        p.switch("p2")
+        self.spin(lambda: p.view and p.view["session"] == "other")
+        self.api.sending.set()
+        self.spin(lambda: not p.sending)
+        self.assertNotIn("p1", p.last_receipt)
+        stale = dict(id="stop", op="play.stop", label="Stop", confirm=False, target="old")
+        self.api.data["p1"].update(activeRequest="another", buttons=[stale])
+        p.switch("p1")
+        self.spin(lambda: bool(p.view))
+        p.choose(stale)
+        self.assertNotIn("已受理一次", p.message.get())
+        self.assertFalse(p.sending)
+        self.assertEqual(len(self.api.calls), 1)
+
+    def test_delivery_display_uses_phase_in_any_language(self):
+        p = self.panel
+        frame = snapshot()
+        frame.update(buttons=[], panels={})
+        for phase, label in (("waiting", "等待答复"), ("accepted", "已收下"),
+                             ("declined", "拒收"), ("unknown", "未确认")):
+            with self.subTest(phase=phase):
+                frame["panels"]["delivery"] = dict(phase=phase, status="Delivery note")
+                p._incoming(copy.deepcopy(frame))
+                self.assertIn(label, self.status_text())
+                self.assertFalse(p.rows)
+        for phase in ("idle", "unavailable", None):
+            frame["panels"]["delivery"] = dict(phase=phase, status="递物已完成")
+            p._incoming(copy.deepcopy(frame))
+            self.assertNotIn("递物已完成", self.status_text())
+        self.assertFalse(self.api.calls)
 
     def test_old_seat_ignored_when_slow(self):
         p = self.panel
@@ -207,7 +329,8 @@ class PanelCases(unittest.TestCase):
 
     def test_disconnect_and_recovery(self):
         p = self.panel
-        self.api.data["p1"]["receipt"] = {"request": "recover", "result": "角色已到场"}
+        self.api.data["p1"]["receipt"] = dict(request="recover", result="角色已到场", op="ship.walk",
+                                               phase="completed", reason="arrived", quantity=0, target=None)
         p.refresh()
         self.spin(lambda: "角色已到场" in p.message.get())
         p.choose(p.view["buttons"][0])
@@ -347,6 +470,39 @@ class PanelCases(unittest.TestCase):
         self.assertIn("7 秒", self.panel.message.get())
         self.assertIn("失焦", self.panel.message.get())
 
+    def test_ledger_needs_no_selected_seat_and_never_dispatches(self):
+        panel = self.daily_page()
+        panel.daily_seats["p2"].set(False)
+        record = dict(status="stopped", day=4, gold=0, left={"p2":2}, recent=[], uncertain=[])
+        with patch("farm_ledger.latest",return_value=record):
+            self.sidebar_button("查看日程账本").invoke()
+            self.spin(lambda: "P2 当天剩余 2 项" in self.status_text())
+        self.assertIsNone(panel.daily)
+        self.assertFalse(self.daily.previewed)
+        self.assertEqual(panel.accept.cget("state"), "disabled")
+
+    def test_resume_has_a_separate_preview_and_requires_fresh_confirmation(self):
+        panel = self.daily_page()
+        panel.daily_seats["p2"].set(False)
+        record = dict(self.daily.result, text="继续上次日程 · P2 今日剩 2 项", resume=("run", 3))
+        self.daily.resume_preview = lambda: record
+        called = []
+        def resume(grant, **options):
+            called.append((grant, options["models"]))
+            return "恢复测试完成"
+        self.daily.resume = resume
+        self.sidebar_button("预览续作").invoke()
+        self.spin(lambda: "P2 今日剩 2 项" in self.status_text())
+        self.assertFalse(called)
+        panel.daily_limit.set("6")
+        self.assertEqual(panel.accept.cget("state"), "disabled")
+        self.sidebar_button("预览续作").invoke()
+        self.spin(lambda: "P2 今日剩 2 项" in self.status_text())
+        panel.accept.invoke()
+        self.spin(lambda: bool(called))
+        self.assertEqual(called, [(record, False)])
+        self.assertFalse(self.daily.started)
+
     def test_daily_offers_only_configured_helpers_and_day_presets(self):
         with patch.dict("farm_panel.SEATS", {"p1": "房主", "p3": "Gemini"}, clear=True):
             win = tk.Toplevel(self.root)
@@ -357,7 +513,10 @@ class PanelCases(unittest.TestCase):
                 self.assertEqual(set(p.daily_seats), {"p3"})
                 controls = p.orders.body.winfo_children()
                 boxes = [w for w in controls if isinstance(w, tk.Checkbutton)]
-                self.assertEqual(len(boxes), 6)
+                self.assertEqual(len(boxes), 7)
+                self.assertIn("F5", boxes[-2].cget("text"))
+                self.assertFalse(p.daily_pots.get())
+                self.assertEqual(p.daily_free.get(), "0")
                 self.assertTrue(any("补水" in b.cget("text") for b in boxes))
                 self.assertTrue(any("播种" in b.cget("text") for b in boxes))
                 self.assertIn("可能计费", boxes[-1].cget("text"))
@@ -371,6 +530,123 @@ class PanelCases(unittest.TestCase):
                 self.assertEqual(p.daily_days.get(), "7")
             finally:
                 p.close()
+
+    def test_daily_intro_only_precedes_a_new_schedule(self):
+        p = self.daily_page()
+        p.daily_seats["p2"].set(False)
+        self.assertIn("预览农活", self.status_text())
+        self.assertIn("确认农活", self.status_text())
+        self.assertEqual(p.preview_button.cget("state"), "disabled")
+        p.daily_seats["p2"].set(True)
+        p.daily_seats["p3"].set(True)
+        self.assertIn("2 位助手", self.status_text())
+        self.assertNotIn("预览农活", self.status_text())
+        p.daily_together.set(True)
+        self.assertIn("Shift+F4  找 P2", self.status_text())
+        self.assertIn("Ctrl+F4  找 P3", self.status_text())
+        self.assertNotIn("找 P4", self.status_text())
+        p.daily_limit.set("0")
+        self.assertNotIn("先选", self.status_text())
+        self.assertFalse(self.daily.started)
+
+    def test_daily_sections_keep_preview_and_show_hidden_permissions(self):
+        p = self.daily_page()
+        self.assertEqual(self.root.state(), "withdrawn")
+        self.assertIn("不问模型", p.daily_status.cget("text"))
+        self.assertFalse(p.daily_open)
+        self.assertFalse(p.seed_budget.master.winfo_manager())
+        self.assertLess(p.preview_button.winfo_y(), p.daily_groups["plant"][0].winfo_y())
+        self.daily_preview()
+        job = p.daily
+        plant = p.daily_groups["plant"][0]
+        plant.invoke()
+        self.assertTrue(p.seed_budget.master.winfo_manager())
+        plant.invoke()
+        self.assertFalse(p.seed_budget.master.winfo_manager())
+        self.assertIs(p.daily, job)
+        self.assertEqual(p.accept.cget("state"), "normal")
+        p.daily_sow.set(True)
+        p.daily_gold.set("350")
+        self.assertIn("350 金", plant.cget("text"))
+        self.assertIsNone(p.daily)
+        self.assertEqual(p.accept.cget("state"), "disabled")
+        p.daily_reserve_walk.set(True)
+        self.assertIn("预留", p.daily_groups["company"][0].cget("text"))
+        p.allowances["visits"].set("2")
+        self.assertIn("走访 2", p.daily_groups["life"][0].cget("text"))
+        p.project.set("社区中心")
+        self.assertIn("社区中心", p.daily_groups["roles"][0].cget("text"))
+        self.assertFalse(self.daily.started)
+
+    def test_collapsed_model_cost_is_visible_across_edits_run_and_stop(self):
+        p = self.daily_page()
+        p.daily_groups["models"][0].invoke()
+        p.daily_models.set(True)
+        p.daily_free.set("3")
+        p.daily_groups["models"][0].invoke()
+        self.assertIn("可能计费", p.daily_groups["models"][0].cget("text"))
+        self.assertIn("可能计费", p.daily_status.cget("text"))
+        self.assertIn("空闲 3 次", p.daily_status.cget("text"))
+        self.assertIn("优先项", p.daily_status.cget("text"))
+        p.orders.canvas.yview_moveto(1)
+        self.assertTrue(p.daily_status.winfo_manager())
+        self.assertIsNot(p.daily_status.master, p.orders.body)
+        self.daily_preview()
+        self.assertTrue(self.status_text().startswith("首轮预计采收"))
+        p.accept.invoke()
+        self.spin(lambda: bool(self.daily.started))
+        self.assertTrue(all(header.cget("state") == "disabled" for header,_ in p.daily_groups.values()))
+        self.assertIn("可能计费", p.daily_status.cget("text"))
+        p.stop_daily.invoke()
+        self.spin(lambda: p.daily is None)
+        self.assertIn("不问模型", p.daily_status.cget("text"))
+        self.assertNotIn("可能计费", p.daily_groups["models"][0].cget("text"))
+        p.filter("craft")
+        self.assertFalse(p.daily_status.winfo_manager())
+        self.assertEqual(self.root.state(), "withdrawn")
+
+    def test_daily_groups_fit_sidebar_and_survive_filter_switch(self):
+        # 隐藏的 Tk 顶层只在首次布局时取窗口尺寸。
+        win = tk.Toplevel(self.root)
+        win.withdraw()
+        geometry = win.geometry
+        with patch.object(win, "geometry", side_effect=lambda *_: geometry("840x530")):
+            p = FarmPanel(win, self.api)
+        try:
+            p.filter("daily")
+            win.update_idletasks()
+            self.assertEqual((win.winfo_width(), win.winfo_height()), (840,530))
+            self.assertLessEqual(p.preview_button.winfo_y() + p.preview_button.winfo_height(),
+                                 p.orders.canvas.winfo_height())
+            self.assertEqual(p.daily_groups["roles"][0].cget("bg"), p.daily_groups["company"][0].cget("bg"))
+            for header, rows in p.daily_groups.values():
+                header.invoke()
+                self.assertTrue(all(row.winfo_manager() for row in rows))
+            win.update_idletasks()
+            self.assertLessEqual(p.orders.body.winfo_reqwidth(), int(p.orders.canvas.cget("width")))
+            p.filter("trip")
+            p.filter("daily")
+            self.assertTrue(p.seed_budget.master.winfo_manager())
+            self.assertFalse(p.daily_models.get())
+            self.assertEqual(win.state(), "withdrawn")
+        finally:
+            p.close()
+
+    def test_daily_compact_labels_match_guide_and_resume_costs_use_own_options(self):
+        p = self.daily_page()
+        names = {w.cget("text") for w in p.orders.body.winfo_children()
+                 if isinstance(w, (tk.Checkbutton, tk.Button))}
+        for text in ("查看当前席长期目标", "允许在所选责任田间接力", "摸室外畜禽", "按需去水边补水"):
+            self.assertIn(text, names)
+        p.daily_free.set("4")
+        self.daily.resume_preview = lambda: dict(self.daily.result, text="继续上次日程", resume=("run",3))
+        p.resume_button.invoke()
+        self.spin(lambda: p.daily and p.daily.expected)
+        self.assertIn("不问模型", p.daily_status.cget("text"))
+        self.assertNotIn("可能计费", p.daily_groups["models"][0].cget("text"))
+        p.cancel()
+        self.assertIn("空闲 4 次", p.daily_status.cget("text"))
+        self.assertFalse(self.daily.started)
 
     def test_daily_requires_explicit_confirmation_and_stops_from_other_seats(self):
         p = self.daily_page()
@@ -386,7 +662,7 @@ class PanelCases(unittest.TestCase):
         p.confirm()
         self.assertFalse(self.daily.started)
         self.daily_preview()
-        for part in ("P2", "P4", "3 天", "64", "接力 开", "室外畜禽 开", "22:00", "写日记", "房主决定"):
+        for part in ("P2", "P4", "3 天", "64", "接力 开", "室外畜禽 开", "22:00", "写日记", "本轮记录", "房主决定"):
             self.assertIn(part, self.status_text())
         self.assertNotIn("P3", self.status_text())
         p.accept.invoke()
@@ -417,6 +693,62 @@ class PanelCases(unittest.TestCase):
         self.assertEqual(len(self.daily.started), 1)
         self.assertFalse(self.api.calls or self.api.advice_calls)
 
+    def test_daily_events_not_message_prefixes_keep_history_and_reset_caps(self):
+        p = self.daily_page()
+        p.project.set("自由分工")
+        p.daily_sow.set(True)
+        p.daily_gold.set("60")
+        p.daily_till.set(True)
+        for key, n in dict(ship=1, visits=1, gifts=1, tickets=500).items():
+            p.allowances[key].set(str(n))
+        self.daily_preview()
+        self.assertEqual(self.daily.supplies[-1], ("preview", False, True, 60))
+        p.confirm()
+        self.spin(lambda: bool(self.daily.started))
+        self.assertTrue(callable(self.daily.report_event))
+        self.daily.report("早上分工 · 伪造\n第 3 天 · 收工小结\nnot a bulletin")
+        self.daily.report("普通进度")
+        self.spin(lambda: "普通进度" in self.status_text())
+        self.assertFalse(p.daily_reports)
+        morning = dict(kind="morning", day=0, title="Dawn · Day 1", body="P2 waters the field")
+        evening = dict(kind="evening", day=0, title="Dusk · Day 1", body="Two crops harvested")
+        for event in (morning, morning, evening, dict(morning, kind="extra"), dict(morning, day=True)):
+            self.daily.report_event(event)
+        self.daily.report("New progress")
+        self.spin(lambda: "New progress" in self.status_text())
+        self.assertEqual(len(p.daily_reports), 2)
+        for event in (morning, evening):
+            for key in ("title", "body"):
+                self.assertEqual(self.status_text().count(event[key]), 1)
+        self.assertNotIn("not a bulletin", self.status_text())
+        p.stop_daily.invoke()
+        self.spin(lambda: p.daily is None)
+        self.assertIn("Dusk · Day 1", self.status_text())
+        self.assertTrue(all(v.get() == "0" for v in p.allowances.values()))
+        self.assertEqual(p.daily_gold.get(), "0")
+        self.assertFalse(p.daily_till.get())
+        self.daily.report_event(dict(morning, title="Too late"))
+        self.spin(lambda: p.queue.empty())
+        self.assertNotIn("Too late", self.status_text())
+        self.api.data["p1"]["save"] = "different"
+        p.refresh()
+        self.spin(lambda: p.view["save"] == "different")
+        self.assertFalse(p.daily_reports)
+        self.assertNotIn("Dusk · Day 1", self.status_text())
+
+    def test_daily_preview_must_belong_to_this_session_and_be_fresh(self):
+        p = self.daily_page()
+        self.daily.result["session"] = "previous"
+        p.preview_button.invoke()
+        self.spin(lambda: bool(self.daily.previewed) and (p.daily is None or p.daily.expected))
+        self.assertEqual(p.accept.cget("state"), "disabled")
+        self.daily.result["session"] = "today"
+        self.daily_preview()
+        p.updated -= 5
+        p.confirm()
+        self.assertIsNone(p.daily)
+        self.assertFalse(self.daily.started)
+
     def test_autonomy_disabled_until_chosen_and_project_change_releases_permissions(self):
         p = self.daily_page()
         self.assertNotIn("autonomy",p._daily_settings()[2])
@@ -435,6 +767,182 @@ class PanelCases(unittest.TestCase):
         self.assertEqual(p.daily_gold.get(),"0")
         self.assertNotIn("autonomy",p._daily_settings()[2])
         self.assertFalse(self.daily.started)
+
+    def test_team_options_need_preview_and_reset_after_stop(self):
+        p = self.daily_page()
+        self.daily_preview()
+        self.assertEqual(self.daily.team_preview, (False,0))
+        p.daily_pots.set(True)
+        self.assertIsNone(p.daily)
+        p.daily_free.set("65")
+        self.assertIsNone(p._daily_settings())
+        p.daily_free.set("2")
+        self.daily_preview()
+        self.assertEqual(self.daily.team_preview, (True,2))
+        self.assertIn("可能计费", self.status_text())
+        self.assertIn("F5", self.status_text())
+        p.accept.invoke()
+        self.spin(lambda: bool(self.daily.started))
+        self.assertEqual(self.daily.team_confirm, (True,2))
+        self.assertEqual(self.daily.models,[False])
+        p.stop_daily.invoke()
+        self.spin(lambda: p.daily is None)
+        self.assertEqual(p.daily_free.get(),"0")
+        self.assertFalse(p.daily_pots.get())
+
+    def test_reserve_walk_is_an_explicit_part_of_the_preview(self):
+        p = self.daily_page()
+        self.assertFalse(p.daily_reserve_walk.get())
+        self.daily_preview()
+        p.daily_reserve_walk.set(True)
+        self.assertTrue(p.daily_together.get())
+        self.assertIsNone(p.daily)
+        self.daily_preview()
+        self.assertTrue(self.daily.reserve_preview)
+        self.assertIn("预留", self.status_text())
+        p.accept.invoke()
+        self.spin(lambda: bool(self.daily.started))
+        self.assertTrue(self.daily.reserve_confirm)
+        p.stop_daily.invoke()
+        self.spin(lambda: p.daily is None)
+        self.assertFalse(p.daily_reserve_walk.get())
+
+    def test_companion_choices_are_local_optional_and_reset_on_stop(self):
+        p = self.daily_page()
+        self.daily_preview()
+        p.daily_together.set(True)
+        self.assertIsNone(p.daily)
+        p.daily_fish_along.set(True)
+        self.daily_preview()
+        self.assertEqual(self.daily.companion_preview, (True,True))
+        self.assertIn("F4", self.status_text())
+        self.assertEqual(self.daily.team_preview, (False,0))
+        p.accept.invoke()
+        self.spin(lambda: bool(self.daily.started))
+        self.assertEqual(self.daily.companion_confirm, (True,True))
+        p.stop_daily.invoke()
+        self.spin(lambda: p.daily is None)
+        self.assertFalse(p.daily_together.get())
+        self.assertFalse(p.daily_fish_along.get())
+
+    def test_recall_requires_idle_budget_own_preview_and_resets(self):
+        p = self.daily_page()
+        self.daily_preview()
+        self.assertFalse(self.daily.recall_preview)
+        p.daily_recall.set(True)
+        self.assertIsNone(p.daily)
+        self.assertIsNone(p._daily_settings())
+        self.assertIn("空闲问模型",p.message.get())
+        p.daily_free.set("1")
+        self.daily_preview()
+        self.assertTrue(self.daily.recall_preview)
+        self.assertIn("共同回忆",self.status_text())
+        p.accept.invoke()
+        self.spin(lambda: bool(self.daily.started))
+        self.assertTrue(self.daily.recall_confirm)
+        p.stop_daily.invoke()
+        self.spin(lambda:p.daily is None)
+        self.assertFalse(p.daily_recall.get())
+
+    def test_outing_requires_new_preview_and_retains_only_latest_stage(self):
+        p = self.daily_page()
+        self.daily_preview()
+        p.daily_explore.set(True)
+        self.assertIsNone(p.daily)
+        p.daily_free.set("1")
+        self.assertIsNone(p._daily_settings())
+        self.assertIn("两位助手", p.message.get())
+        p.daily_seats["p3"].set(True)
+        p.daily_free.set("0")
+        self.assertIn("空闲问模型", p.message.get())
+        p.daily_free.set("1")
+        self.daily_preview()
+        self.assertTrue(self.daily.explore_preview)
+        self.assertIn("结伴", self.status_text())
+        p.accept.invoke()
+        self.spin(lambda: bool(self.daily.started))
+        self.assertTrue(self.daily.explore_confirm)
+        for text in ("等着答复", "两人回到农场"):
+            self.daily.report_event(dict(kind="outing", day=0, title="结伴出游", body=text))
+        self.daily.report("新进度")
+        self.spin(lambda: "新进度" in self.status_text())
+        self.assertNotIn("等着答复", self.status_text())
+        self.assertEqual(self.status_text().count("两人回到农场"), 1)
+        p.stop_daily.invoke()
+        self.spin(lambda: p.daily is None)
+        self.assertFalse(p.daily_explore.get())
+        self.assertIn("两人回到农场", self.status_text())
+
+    def test_cooperation_local_schedule_keeps_result_once_and_rejects_stale_updates(self):
+        p = self.daily_page()
+        self.daily_preview()
+        p.accept.invoke()
+        self.spin(lambda: bool(self.daily.started))
+        job = p.daily
+        event = dict(kind="cooperation", day=0, title="第 1 天 · 队友动态", body="P2 接下了求助")
+        p.filter("craft")
+        self.daily.report_event(event)
+        final = dict(event, body="P2 接下了求助\nP2 已抵达")
+        self.daily.report(final["title"] + "\n" + final["body"])
+        self.daily.report_event(final)
+        self.spin(lambda: p.queue.empty())
+        p.filter("daily")
+        self.assertEqual(len(p.daily_reports), 1)
+        text = self.status_text()
+        for part in (final["title"], *final["body"].splitlines()):
+            self.assertEqual(text.count(part), 1)
+        self.assertLess(text.index("P2 已抵达"), text.index("日常农活"))
+        for invalid in (dict(event, kind=[]), dict(event, kind="outing"), dict(event, day=True),
+                        dict(event, day=-1), dict(event, day=1), dict(event, body=" ")):
+            p._daily_result("event", job, invalid, None)
+        self.assertEqual(p.daily_reports, (((0,"cooperation"), final["title"], final["body"]),))
+        self.api.data["p1"]["save"] = "new"
+        p._incoming(copy.deepcopy(self.api.data["p1"]))
+        p._daily_result("event", job, event, None)
+        self.assertFalse(p.daily_reports)
+        self.assertNotIn("P2 已抵达", self.status_text())
+        self.assertTrue(job.stop.is_set())
+
+    def test_daily_history_pages_keep_four_reports_per_day_and_scroll_position(self):
+        p = self.daily_page()
+        p.daily_days.set("28")
+        p.project.set("自由分工")
+        p.daily_explore.set(True)
+        p.daily_seats["p3"].set(True)
+        p.daily_free.set("1")
+        self.daily.result["day"] = 5
+        self.daily_preview()
+        p.confirm()
+        self.spin(lambda: bool(self.daily.started))
+        with patch.object(p, "_display"):
+            for day in range(5, 33):
+                for kind in ("morning", "outing", "cooperation", "evening"):
+                    event = dict(kind=kind, day=day, title=f"Day {day+1} {kind}", body="Details")
+                    p._daily_result("event", p.daily, event, None)
+        p._display()
+        self.assertEqual(len(p.daily_reports), 112)
+        self.assertIn("Day 33 cooperation", self.status_text())
+        self.assertNotIn("Day 32 cooperation", self.status_text())
+        def press(title):
+            next(w for bar in p.actions.body.winfo_children() for w in bar.winfo_children()
+                 if isinstance(w,tk.Button) and w.cget("text") == title).invoke()
+        press("前一天")
+        self.assertIn("Day 32 cooperation", self.status_text())
+        p.actions.canvas.yview_moveto(.2)
+        self.root.update_idletasks()
+        before = p.actions.canvas.canvasy(0)
+        self.assertGreater(before, 20)
+        p._daily_result("event", p.daily, dict(event, body="New result"), None)
+        p._incoming(dict(p.view, map="Town"))
+        self.assertIn("Day 32 cooperation", self.status_text())
+        self.assertNotIn("New result", self.status_text())
+        self.assertAlmostEqual(p.actions.canvas.canvasy(0), before, delta=2)
+        press("看最新")
+        self.assertIn("New result", self.status_text())
+        p.stop_daily.invoke()
+        self.spin(lambda: p.daily is None)
+        self.assertIn("本轮已停止", self.status_text())
+        self.assertIn("Day 33 cooperation", self.status_text())
 
     def test_daily_model_opt_in_needs_own_preview_and_resets_after_stop(self):
         p = self.daily_page()
@@ -656,7 +1164,8 @@ class PanelCases(unittest.TestCase):
         self.trip_preview()
         p.confirm()
         self.spin(lambda: bool(self.trip.started))
-        self.api.data["p4"]["buttons"].append(dict(op="play.stop", id="stop", label="停止本席输入", confirm=False))
+        self.api.data["p4"]["activeRequest"] = "trip"
+        self.api.data["p4"]["buttons"].append(dict(op="play.stop", id="stop", label="停止本席输入", confirm=False, target="trip"))
         p.filter("")
         p.refresh()
         self.spin(lambda: len(p.rows) == 2)
@@ -711,10 +1220,11 @@ class PanelCases(unittest.TestCase):
         p.confirm()
         self.assertNotIn("首轮预计采收", self.status_text())
         for change in (dict(save="other"), dict(session="new"), dict(paused=True)):
+            self.daily.result["session"] = p.view["session"]
             self.daily_preview()
             self.api.data["p1"].update(change)
             p.refresh()
-            self.spin(lambda: not p.reading)
+            self.spin(lambda: not p.reading and all(p.view.get(k) == v for k,v in change.items()))
             p.confirm()
             self.assertNotIn("首轮预计采收", self.status_text())
         self.assertFalse(self.daily.started)
@@ -867,8 +1377,8 @@ class PanelCases(unittest.TestCase):
     def test_pending_model_does_not_block_single_seat_stop(self):
         p = self.festival_page()
         self.api.advice_ready.clear()
-        stop = dict(id="now", op="play.stop", label="停止本席输入", confirm=False)
-        self.api.data["p1"].update(busy=True, buttons=[stop])
+        stop = dict(id="now", op="play.stop", label="停止本席输入", confirm=False, target="hunt")
+        self.api.data["p1"].update(busy=True, buttons=[stop], activeRequest="hunt")
         p.refresh()
         self.spin(lambda: p.view.get("busy"))
         self.sidebar_button("询问模型").invoke()
@@ -881,6 +1391,8 @@ class PanelCases(unittest.TestCase):
         self.api.advice_ready.set()
         self.spin(lambda: self.api.advice_done.is_set() and not p.sending and p.queue.empty())
         self.assertNotIn("三席建议", self.sidebar())
+        self.assertIn("已停止", p.caption.cget("text"))
+        self.assertIn("Input stopped", p.message.get())
 
     def test_expired_advice_and_scene_changes_do_not_select_actions(self):
         p = self.festival_page()
@@ -936,8 +1448,8 @@ class PanelCases(unittest.TestCase):
         p.confirm()
         self.spin(lambda: "已受理一次" in p.message.get())
         self.assertEqual(self.api.calls, [("p2", "meal", True)])
-        data.update(map="UndergroundMine122", busy=True, buttons=[
-            dict(id="stop", op="play.stop", label="停止本席输入", confirm=False)])
+        data.update(map="UndergroundMine122", busy=True, activeRequest="abc", buttons=[
+            dict(id="stop", op="play.stop", label="停止本席输入", confirm=False, target="abc")])
         data["panels"]["festival"]["status"] = "迎战 · 挥剑 1/24，进食 0/2"
         p.refresh()
         self.spin(lambda: p.view.get("busy"))
@@ -949,8 +1461,8 @@ class PanelCases(unittest.TestCase):
 
     def test_festival_fishing_stop_visible_while_rod_remains_in_water(self):
         data = self.api.data["p1"]
-        data.update(menu=None, map="Forest", busy=True,
-                    buttons=[dict(id="one", op="play.stop", label="停止本席输入", confirm=False)],
+        data.update(menu=None, map="Forest", busy=True, activeRequest="fish",
+                    buttons=[dict(id="one", op="play.stop", label="停止本席输入", confirm=False, target="fish")],
                     panels={"festival": {"phase": "TroutDerby", "status": "鳟鱼大赛 · 等鱼"},
                             "play": {"status": "正在协助本竿"}})
         self.panel.filter("festival")
@@ -958,7 +1470,7 @@ class PanelCases(unittest.TestCase):
         self.spin(lambda: self.panel.view.get("busy"))
         self.assertIn("正在协助本竿", self.status_text())
         self.assertEqual(self.panel.rows[0][0]["op"], "play.stop")
-        data.update(busy=False, stopped="已停止本席输入", buttons=[])
+        data.update(busy=False, activeRequest=None, stopped="已停止本席输入", buttons=[])
         data["panels"]["play"] = None
         self.panel.refresh()
         self.spin(lambda: self.panel.view.get("stopped"))

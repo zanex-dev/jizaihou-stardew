@@ -94,7 +94,7 @@ class TestAutonomy(TestCase):
         p=d.preview(self.team,**self.req)
         self.assertEqual(len([v for v in p["plans"].values() if v]),1)
         self.assertEqual(p["plans"]["p2"][0]["qty"],1)
-        self.p3["seeds"]=[dict(id="472",name="Parsnip Seeds",quality=0,stack=1,slot=1)]
+        self.p3["seeds"]=[dict(id="472",name="Parsnip Seeds",quality=0,stack=1,slot=1,stamp="a"*32)]
         p=d.preview(self.team,**self.req)
         self.assertFalse(p["plans"]["p2"])
         self.assertEqual(p["plans"]["p3"][0]["action"],"sow")
@@ -102,10 +102,10 @@ class TestAutonomy(TestCase):
         r=d._Round(d.preview(self.team,**self.req),self.stop,self.report.append)
         r.begin_day(self.frame)
         with patch.object(r,"perform",return_value="done") as perform,ThreadPoolExecutor(2) as pool,patch.object(self.stop,"wait"):
-            r.work(pool,self.frame,d._load()[1],False)
+            r.work(pool,self.frame,False)
             perform.assert_called_once()
             self.farm["planted"]["(O)24"]=1
-            r.work(pool,self.frame,d._load()[1],False)
+            r.work(pool,self.frame,False)
             perform.assert_called_once()
 
     def test_lost_target_cancels_purchase_and_changed_preview(self):
@@ -120,7 +120,7 @@ class TestAutonomy(TestCase):
         self.call.assert_not_called()
 
     def test_community_seed_prefers_clear_soil_to_closer_weeds(self):
-        self.p2["seeds"]=[dict(id="472",name="Parsnip Seeds",quality=0,stack=1,slot=1)]
+        self.p2["seeds"]=[dict(id="472",name="Parsnip Seeds",quality=0,stack=1,slot=1,stamp="b"*32)]
         self.farm["empty"]=[dict(x=1,y=1,wet=True,weeds=1),dict(x=3,y=2,wet=False,weeds=0)]
         g=d.preview(self.team,**self.req)
         self.assertEqual(g["plans"]["p2"][0]["tile"],[3,2])
@@ -134,12 +134,15 @@ class TestAutonomy(TestCase):
         v=self.views["p2"]
         self.frame["bags"][0]["items"].append(item())
         v["panels"]=dict(ship=dict(lots=[dict(id="(O)24",slot=2,count=1,stamp="B")]))
-        v["neighbors"]=dict(people=[dict(name="Pierre",label="皮埃尔",map="Town",given=0,talked=False,
-                            birthday=True,points=5,gift=dict(item(),loved=True))])
+        member=self.rows["p2"]
+        stack=dict(item(),plain=True,stamp="c"*32)
+        member.update(items=[stack],emptySlots=[0,1,3,4,5],space=5)
+        member["options"]["visits"]=[dict(name="Pierre",label="皮埃尔",map="Town",tile=[8,9],
+                            given=0,talked=False,birthday=True,points=5,gift=stack,loved=True)]
         grant=d.preview(self.team,autonomy=self.opts,life=dict(visits=1,gifts=1,ship=1))
         r=d._Round(grant,self.stop,self.report.append)
         r.begin_day(self.frame)
-        r.earned["p2"]["(O)24"]=(dict(item(),local_stamp="B"),1)
+        r.earned["p2"]["(O)24"]=(stack,1)
         choices=r.offers(self.frame,{"p2":self.p2})
         self.assertNotIn("ship",choices["p2"])
         self.assertIsNone(choices["p2"]["visit"]["gift"])

@@ -1,6 +1,14 @@
 """多人日程的额外授权、任务选择与背包核验。每个额度覆盖整轮所有助手。"""
 
+from collections import Counter
+from itertools import product
+import re
+import time
+
+import farm_crew as crew
+from farm_gateway import Gateway
 import farm_outfit
+from farm_tasks import inventory
 
 GOALS = {"balanced": "农活优先", "income": "优先出货", "mining": "优先下矿", "friends": "优先走访"}
 DEFAULTS = dict(goal="balanced", miner="auto", tickets=0, store=False, meal=False, visits=0, gifts=0, ship=0)
@@ -81,227 +89,255 @@ def describe(opts, frame):
     return lines, key
 
 
+_GIFT_KEYS = ("id", "slot", "quality", "count", "stamp")
+
+
+def _seat(frame, view):
+    players = frame["control"]["players"]
+    seat = view.get("seat") or next((s for s, v in players.items() if v is view), None)
+    if seat not in crew.SEATS or (players.get(seat) or {}).get("name") != crew.SEATS[seat]:
+        raise RuntimeError("请使用同一帧的助手席位。")
+    row = Gateway(read=lambda: frame).view(seat)
+    if row["seatConflict"] or view.get("name") != row["name"] or view.get("map") != row["map"]:
+        raise RuntimeError("不确定本席角色或地图，请核对分屏。")
+    return row
+
+
+def _ordinary(row):
+    return (row.get("safe") is True and row.get("plain") is True
+            and type(row.get("quality")) is int and row["quality"] == 0
+            and type(row.get("slot")) is int and row["slot"] >= 0
+            and isinstance(row.get("stamp"), str) and row["stamp"]
+            and type(row.get("count")) is int and 1 <= row["count"] <= 999)
+
+
 def stack(frame, view, ident):
     if ident not in PRODUCE | GIFTS:
         return None
-    bag = farm_outfit._bag(frame, view)
-    found = [r for r in bag if r["id"] == ident]
-    if len(found) != 1:
-        return None
-    r = found[0]
-    if (
-        r.get("safe") is not True
-        or r["quality"] != 0
-        or not r.get("stamp")
-        or not r.get("name")
-        or type(r["count"]) is not int
-        or not 1 <= r["count"] <= 999
-    ):
-        return None
-    labels = {r["name"], r["displayName"]}
-    if any(i is not r and labels.intersection((i["name"], i["displayName"])) for i in bag):
-        return None
-    return r
+    found = [r for r in inventory(_seat(frame, view)) if r["id"] == ident]
+    if len(found) == 1 and _ordinary(found[0]):
+        return found[0].copy()
 
 
 def harvest_stack(frame, view, ident):
-    row = stack(frame, view, ident)
-    local = ((view.get("panels") or {}).get("ship") or {}).get("lots", ())
-    lots = [r for r in local if r["id"] == ident]
-    if not row or len(lots) != 1 or not lots[0].get("stamp"):
-        return None
-    lot = lots[0]
-    if (row["slot"], row["count"]) != (lot["slot"], lot["count"]):
-        return None
-    return dict(row, local_stamp=lot["stamp"])
+    """出货保留唯一普通堆的限制。实例来自本席此次采样，不再读取房主侧副本。"""
+    return stack(frame, view, ident) if ident in PRODUCE else None
 
 
 def credit(before, after):
     """只记一次采收可以解释的正增量，不从整包数量推算。"""
-    if not after or after.get("id") not in PRODUCE:
+    if not after or after.get("id") not in PRODUCE or not _ordinary(after):
         return 0
-    if before and any(before.get(k) != after.get(k) for k in ("id", "slot", "stamp", "local_stamp")):
+    if before is not None and (not _ordinary(before) or
+                               any(before.get(k) != after[k] for k in ("id", "slot", "quality", "stamp"))):
         return 0
     diff = after["count"] - (before["count"] if before else 0)
     return diff if 1 <= diff <= 4 else 0
 
 
+def _allowed(frame, ident):
+    native = frame["control"]["native"]
+    board = (native.get("host") or {}).get("community") or {}
+    stamp = native.get("hostUpdated")
+    needs = board.get("needs")
+    return (type(stamp) is int and 0 <= int(time.time()*1000) - stamp <= 3000
+            and board.get("state") in ("ready", "closed", "complete", "joja") and board.get("partial") is False
+            and isinstance(needs, list) and all(isinstance(n, dict) and isinstance(n.get("id"), str)
+                                               and n["id"] and n["id"] != ident for n in needs))
+
+
+def _tile(value):
+    return isinstance(value, list) and len(value) == 2 and all(type(x) is int and 0 <= x <= 300 for x in value)
+
+
+def _scope(frame, seat):
+    control = frame["control"]
+    row = control["native"]["seats"][seat]
+    return dict(save=frame["save"], session=control["session"], day=control["day"], routine=frame["routine"]["id"],
+                seat=seat, farmer=row["farmer"], screen=row["screen"], manual=row["manual"])
+
+
+def _closing(row):
+    night = row.get("hostNight") or {}
+    return (night.get("day") != row["day"] or night.get("due") is not False or night.get("changingDay") is not False
+            or night.get("readyCheck") is not False or row.get("hostMenu") == "ReadyCheckDialog"
+            or type(row.get("time")) is not int or row["time"] >= 2200)
+
+
 def neighbor(frame, view, give, *, name=None):
+    row = _seat(frame, view)
+    host = frame["control"]["players"]["p1"]
+    if (type(give) is not bool or _closing(row) or not 900 <= row["time"] < 1530
+            or row.get("phase") != "ready" or row.get("active")
+            or row["paused"] is not False or view.get("focused") is not True or host.get("focused") is not True
+            or row.get("menu") or row.get("dialogue") or row.get("sleep") != "awake"
+            or any(view.get(k) for k in ("busy", "menu", "festival", "minigame"))
+            or not (row.get("grants") or {}).get("visit")):
+        return None
+    bag = {i["slot"]: i for i in inventory(row)} if give else {}
+    people = (row.get("options") or {}).get("visits") or []
+    counts = Counter(p.get("name") for p in people)
     choices = []
-    for p in (view.get("neighbors") or {}).get("people", []):
-        who, place = p["name"], p["map"]
-        if (
-            name
-            and who != name
-            or p["talked"]
-            or place not in PUBLIC
-            or not who.isascii()
-            or place == "Saloon"
-            and frame["time"] < 1200
-        ):
+    for p in people:
+        who, place = p.get("name"), p.get("map")
+        if (not isinstance(who, str) or not who.strip() or counts[who] != 1 or name is not None and who != name
+                or p.get("talked") or place not in PUBLIC or not _tile(p.get("tile"))
+                or place == "Saloon" and row["time"] < 1200):
             continue
         gift = None
         g = p.get("gift")
-        if give and g and g["id"] in GIFTS and p["given"] == 0:
-            row = stack(frame, view, g["id"])
-            if row and all(row[k] == g[k] for k in ("slot", "id", "count", "name")):
-                gift = row
-        # 先找寿星、已知喜好和公开店面，少打扰私人卧室里的村民。
+        if (give and isinstance(g, dict) and g.get("id") in GIFTS and type(g.get("slot")) is int
+                and type(p.get("given")) is int and p["given"] == 0 and _allowed(frame, g["id"])):
+            item = bag.get(g["slot"])
+            if (item and _ordinary(item)
+                    and all(type(g.get(k)) is type(item[k]) and item[k] == g[k] for k in _GIFT_KEYS)):
+                gift = {k: item[k] for k in _GIFT_KEYS}
         score = (
             not p["birthday"],
             gift is None,
-            not (gift and g["loved"]),
+            not (gift and p.get("loved") is True),
             place != COUNTER.get(who) and place not in ("Town", "Beach", "Forest", "Mountain"),
             p["points"],
             who,
         )
-        choices.append((score, dict(name=who, label=p["label"], map=place, gift=gift)))
+        choices.append((score, dict(name=who, label=p.get("label") or who, map=place, tile=p["tile"].copy(),
+                                    gift=gift, scope=_scope(frame, row["seat"]))))
     return min(choices, key=lambda pair: pair[0])[1] if choices else None
 
 
-def choose(offers, preferences, busy, goal, rotation):
-    """同一席只接一项，先给选择更少的席位分配。农活未完时仅让优先目标或主动认领者外出。"""
+def choose(offers, preferences, busy, goal, rotation, *, load=None):
+    """最多三席三种任务。整体匹配，避免让唯一可下矿的助手占掉大家都能做的差事。"""
     seats = sorted(offers)
     if not seats:
         return {}
     n = rotation % len(seats)
     order = seats[n:] + seats[:n]
     first = {"mining": "mine", "friends": "visit", "income": "ship"}.get(goal)
-    chosen = {}
-    for role in dict.fromkeys((first, "ship", "mine", "visit")):
-        if not role:
+    roles = tuple(dict.fromkeys(r for r in (first, "ship", "mine", "visit") if r))
+    choices = [[s for s in order if role in offers[s] and
+                (s not in busy or first == role or preferences.get(s) == role)] + [None] for role in roles]
+    best, chosen = None, {}
+    for assignment in product(*choices):
+        jobs = {s: role for s, role in zip(assignment, roles) if s}
+        if len(jobs) != sum(bool(s) for s in assignment):
             continue
-        people = [
-            s
-            for s in order
-            if role in offers[s]
-            and s not in chosen
-            and (s not in busy or first == role or preferences.get(s) == role)
-        ]
-        if people:
-            best = min(people, key=lambda s: (preferences.get(s) != role, len(offers[s])))
-            chosen[best] = role
+        score = (first in jobs.values(), len(jobs),
+                 sum(preferences.get(s) == role for s, role in jobs.items()),
+                 tuple(bool(s) for s in assignment),
+                 -sum((load or {}).get(s, 0) for s in jobs), -sum(len(offers[s]) for s in jobs))
+        if best is None or score > best:
+            best, chosen = score, jobs
     return chosen
 
 
-def visit(seat, target, check, stop, report):
-    """check() 复核本局和手动接管计数。只继续同一位村民的普通台词。"""
-    import farm_crew as crew
-    from farm_daily import _location
-    import farm_tasks
+def _permit(plan, team, seat, day, gift):
+    fields = ("day", "days", "gold", "visits", "gifts")
+    if (not isinstance(plan, dict) or not isinstance(plan.get("id"), str)
+            or not re.fullmatch("[0-9a-f]{32}", plan["id"]) or any(type(plan.get(k)) is not int for k in fields)
+            or not 0 <= plan["day"] <= day < plan["day"] + plan["days"] or not 1 <= plan["days"] <= 28
+            or not 0 <= plan["gold"] <= 9999 or not 1 <= plan["visits"] <= 28
+            or not int(gift is not None) <= plan["gifts"] <= plan["visits"]
+            or not isinstance(team, dict) or seat not in team
+            or any(s not in crew.SEATS or type(m) is not int or m < 0 for s, m in team.items())):
+        raise ValueError("走访须绑定当前团队确认的日程和有效额度。")
 
-    name, place, gift = target["name"], target["map"], target["gift"]
-    catalog = crew.list_tools(seat)
 
-    def call(tool, **kw):
-        return crew.call(seat, tool, catalog=catalog, **kw)
+def _bag(row):
+    return {i["slot"]: {k: i[k] for k in _GIFT_KEYS} for i in inventory(row)}
 
-    def live(*, dialogue=False):
-        for _ in range(22):
-            sample = check()
-            if sample:
-                frame, view, me, day = sample
-                if (_location(me, view) or view.get("map") == me.get("location")) and view.get("menu") == me.get(
-                    "menu"
-                ):
-                    if view.get("menu") or me.get("dialogue"):
-                        n = view.get("neighbors") or {}
-                        if not (
-                            dialogue
-                            and view["menu"] == "DialogueBox"
-                            and n.get("speaker") == name
-                            and n.get("plain") is True
-                        ):
-                            raise RuntimeError("遇到选项、剧情或其他菜单，请接管。")
-                    return frame, view, me, day
-            if stop.wait(0.2):
-                break
-        raise RuntimeError("未读到一致的地图和对话，请核对本席。")
 
-    def walk(dest):
-        for _ in range(3):
-            f, v, me, _ = live()
-            if me["location"] == dest:
-                return
-            if dest != "Farm" and (f.get("closing") or f["time"] >= 1600):
-                return
-            if not call("think", text="I will follow the path and return to my farm before night.")[1]:
-                break
-            current = live()
-            if current[2]["location"] != me["location"]:
-                break
-            if dest != "Farm" and current[0].get("closing"):
-                return
-            text, ok = call(
-                "travel_to",
-                location=dest,
-                reason="Walk to visit a neighbor" if dest != "Farm" else "Walk back to my farm",
-            )
-            if ok and text.startswith(f"Arrived in {dest} "):
-                if live()[2]["location"] == dest:
-                    return
-                break
-            if not (
-                text.startswith("Interrupted: your travel_to was stopped at ")
-                and " came into view." in text.partition("\n")[0]
-            ):
-                break
-            report(seat.upper() + " 遇见队友，核实当前位置后续走。")
-            if stop.wait(1):
-                break
-        raise RuntimeError("走访路线受阻，请核对本席。")
+def visit(seat, target, check, stop, report, *, plan, team):
+    """调用方已占整轮额度与当日名额。check 每次返回核过团队及项目预留的完整快照。"""
+    gift = target["gift"]
+    _permit(plan, team, seat, target["scope"]["day"], gift)
+    plan, team = plan.copy(), team.copy()
+    changed = False
+    frame = None
 
-    walk(place)
-    f, v, me, day = live()
-    if f.get("closing") and _location(me, v) == "Home":
+    def read():
+        nonlocal frame, changed
+        try:
+            frame = check()
+            if (not frame or _scope(frame, seat) != target["scope"] or frame.get("paused") is not False
+                    or any(frame["routine"]["manual"].get(s, 0) != n for s, n in team.items())):
+                raise RuntimeError("日程、角色或团队接管记录已变化。")
+        except (OSError, RuntimeError, ValueError, KeyError):
+            changed = True
+            raise
+        return frame
+
+    def stopped():
+        return changed or stop.is_set()
+
+    def stop_visit():
+        return (stopped() or (frame["control"]["native"].get("night") or {}).get("due") is not False
+                or gift is not None and not _allowed(frame, gift["id"]))
+
+    client = Gateway(read=read)
+    origin = client.view(seat)
+    if stopped() or _closing(origin):
         return None
-    if (
-        f.get("closing")
-        or f["time"] >= 1700
-        or me["location"] != place
-        or neighbor(f, v, bool(gift), name=name) != target
-    ):
-        walk("Farm")
+    candidate = neighbor(frame, frame["control"]["players"][seat], gift is not None, name=target["name"])
+    if not candidate or any(candidate[k] != target[k] for k in ("name", "map", "tile", "gift")):
         return None
-    if not call("think", text="I will greet my neighbor and respect their schedule.")[1]:
-        raise RuntimeError("走访准备未完成。")
-    args = {}
+    # 不接受调用方捏造的槽位或数量，只投递本席当前样本中那份目标。
+    target, gift = candidate, candidate["gift"]
+    home = (origin.get("world") or {}).get("home")
+    if origin["map"] not in ("Farm", "FarmHouse", home) or not _tile(origin.get("tile")):
+        raise RuntimeError("未核实走访的出发位置。")
+    expected = _bag(origin)
     if gift:
-        bag = farm_tasks._bag(seat, catalog, day)
-        rows = [r for r in bag if r["stamp"] == gift["stamp"] and r["slot"] == gift["slot"]]
-        if len(rows) != 1 or rows[0]["count"] != gift["count"] or rows[0]["safe"] is not True:
-            raise RuntimeError("礼物已变化，请重新确认。")
-        args["gift_item"] = rows[0]["mcpName"]
-    f, v, me, _ = live()
-    if (
-        f.get("closing")
-        or f["time"] >= 1700
-        or me["location"] != place
-        or neighbor(f, v, bool(gift), name=name) != target
-    ):
-        walk("Farm")
-        return None
-    text, ok = call("talk_to", name=name, go=False, reason="Greet a neighbor", **args)
-    if not ok and text.startswith("Couldn't start a conversation with ") and not gift:
-        walk("Farm")
-        return None
-    if not ok or not text.startswith(f"Talking to {name} (friendship ") or gift and "Gift: " not in text:
-        raise RuntimeError("走访回执不明确，请核对对话与背包。")
-    for i in range(9):
-        if stop.wait(1.0):
-            raise RuntimeError("走访已中断。")
-        f, v, me, _ = live(dialogue=True)
-        if not me.get("menu"):
+        if gift["count"] == 1:
+            del expected[gift["slot"]]
+        else:
+            expected[gift["slot"]]["count"] -= 1
+
+    # 一次投递只使用刚刚复核的采样。游戏端每帧检查目标与原堆，失败不换人或补送。
+    job = Gateway(read=lambda: frame).submit(
+        seat, "visit", target["tile"], expected=origin, destination=target["map"],
+        data=dict(name=target["name"], gift=gift), team=team, plan=plan)
+    result = client.wait(job, timeout=155, stop=stop_visit)
+    done = result["status"] == "completed" and result.get("outcome") == "done"
+    missed = result["status"] == "blocked" and result.get("reason") in (
+        "absent", "target_changed", "already_visited", "gift_changed", "late_travel", "outside_window")
+    if not (done or missed) or stopped():
+        if result.get("outcome") == "done":
+            report(seat.upper() + (" 本次赠礼已核实。" if gift else " 本次交谈已核实。"))
+        raise RuntimeError("走访中断或效果待核对，请接管本席，勿重复送礼。")
+    current = client.view(seat)
+    if done:
+        facts = result["evidence"]
+        if (current["sample"] < facts["afterSample"] or current["sample"] <= origin["sample"]
+                or current["map"] != target["map"] or current.get("tile") != facts["stand"]
+                or _bag(current) != expected):
+            raise RuntimeError("未核实走访后的本席站位或背包，请接管，不再重试。")
+        report(f"{seat.upper()} 已拜访 {target['label']}" + ("，已核实送出一份礼物。" if gift else "。"))
+    outcome = ("gift" if gift else "visit") if done else None
+
+    # 换日准备交给 Night。正常回程只走回本次出发时亲自站过的格子。
+    deadline = time.monotonic()+3
+    while True:
+        if _closing(current):
+            return outcome
+        if (stopped() or current.get("menu") or current.get("dialogue") or current.get("active")
+                or current.get("seatConflict") or current["map"] != target["map"] and not missed):
+            raise RuntimeError("回程前本席状态已变化，请接管。")
+        if current["map"] == origin["map"]:
+            return outcome
+        if current["phase"] == "ready" and current["grants"].get("travel"):
             break
-        if i == 8 or not call("respond", reason="Listen to my neighbor")[1]:
-            raise RuntimeError("请接管未结束的对话。")
-    rows = [p for p in v["neighbors"]["people"] if p["name"] == name]
-    if len(rows) != 1 or not (rows[0]["given"] == 1 if gift else rows[0]["talked"] is True):
-        raise RuntimeError("未核实村民的当天记录。")
-    if gift:
-        items = [r for r in farm_outfit._bag(f, v) if r["id"] == gift["id"]]
-        if gift["count"] == 1 and items or gift["count"] > 1 and items != [dict(gift, count=gift["count"] - 1)]:
-            raise RuntimeError("礼物数量未核实，请核对背包。")
-    report(f"{seat.upper()} 已拜访 {target['label']}" + ("，已核实送出一份礼物。" if gift else "。"))
-    walk("Farm")
-    return "gift" if gift else "visit"
+        if time.monotonic() >= deadline:
+            raise RuntimeError("等待本席返程许可超时，请接管。")
+        time.sleep(.1)
+        current = client.view(seat)
+
+    back = Gateway(read=lambda: frame).submit(seat, "travel", origin["tile"], destination=origin["map"],
+                                             expected=current, team=team)
+    result = client.wait(back, timeout=155, stop=stopped)
+    if stopped() or result["status"] != "completed" or result.get("outcome") != "done":
+        raise RuntimeError("走访返程未核实，请接管本席。")
+    arrived = client.view(seat)
+    if (arrived["sample"] < result["evidence"]["afterSample"] or arrived["sample"] <= current["sample"]
+            or arrived["map"] != origin["map"] or arrived.get("tile") != origin["tile"]):
+        raise RuntimeError("走访返程落点不符，请接管本席。")
+    return outcome

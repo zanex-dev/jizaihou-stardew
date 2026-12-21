@@ -13,6 +13,9 @@ $refs = foreach ($name in $names) {
 }
 $trees = foreach ($file in 'ModEntry.cs','JrpServer.cs','CrabPots.cs','FarmPreview.cs','FarmRoutine.cs','CommunityNeeds.cs','PotOrder.cs','BaitChest.cs','Depot.cs','Neighbors.cs','Shipping.cs','BinPassage.cs',
         'Actions.cs','Construction.cs','House.cs','Delivery.cs','Workshop.cs','Social.cs','Budget.cs','Seats.cs',
+        'SeatBinding.cs','LocalJoin.cs','JobLedger.cs','JobInbox.cs','HelpFeedback.cs','NativeFrame.cs','RouteSearch.cs','IJobAction.cs','SeatWalk.cs','FieldWork.cs',
+        'WorldFacts.cs','FarmPaths.cs','Travel.cs','Growing.cs','InventoryWork.cs','Bedtime.cs','SeedPurchase.cs','AnimalWork.cs','Visit.cs','FreeActions.cs',
+        'CrewActivity.cs','OutingNote.cs','CompanionSignal.cs','FarmJournal.cs','HostVoice.cs','HostVoiceHud.cs',
         'Arcade.cs','ArcadePlay.cs','Excursion.cs','Booths.cs','Festivals.cs','FestivalDays.cs','FestivalEvents.cs','FestivalTrade.cs','FestivalCavern.cs','FestivalSurvival.cs','FestivalTeam.cs','FestivalEntrance.cs',
         'Casino.cs','Admission.cs','FairGames.cs') {
     $path = Join-Path $PSScriptRoot $file

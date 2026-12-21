@@ -14,21 +14,28 @@ import farm_models
 
 class TestActions(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.multiple(a.crew, SAVE="trial", HOST="host"))
+        helpers = {"p2":"Codex", "p3":"Gemini"}
+        self.enterContext(patch.multiple(a.crew, SAVE="trial", HOST="host", SEATS=helpers))
+        self.enterContext(patch.object(a, "SEATS", ("p1", *helpers)))
         self.dir = TemporaryDirectory()
         self.addCleanup(self.dir.cleanup)
         p = patch.object(a.tempfile, "gettempdir", return_value=self.dir.name)
         p.start()
         self.addCleanup(p.stop)
         self.path = Path(self.dir.name)/("stardew-trio-" + "f"*32 + "-p2.action")
-        self.screen = dict(name="Codex", buttons=[dict(id="a", label="做一件衬衫", op="craft.start", confirm=True)])
-        self.view = dict(save=a.crew.SAVE, paused=False, control=dict(session="f"*32, players={"p2":self.screen, "p1":dict(name=a.crew.HOST)}))
+        self.screen = dict(name="Codex", map="FarmHouse", menu="TailoringMenu", focused=True, busy=False,
+                           activeRequest=None, receipt=None, minigame=None,
+                           buttons=[dict(id="a", label="做一件衬衫", op="craft.start", confirm=True)])
+        self.view = dict(save=a.crew.SAVE, paused=False, time=940, control=dict(session="f"*32, day=0,
+                         players={"p2":self.screen, "p1":dict(name=a.crew.HOST, menu=None, receipt=None)}))
 
     def read(self):
         return self.view
 
     def test_panel_identity(self):
-        self.assertEqual(a.list_actions("p2", read=self.read)["name"], "Codex")
+        current = a.list_actions("p2", read=self.read)
+        self.assertEqual((current["name"], current["seat"], current["menu"]), ("Codex", "p2", "TailoringMenu"))
+        self.assertIsNone(current["activeRequest"])
         self.assertRaises(RuntimeError, a.list_actions,"p3", read=self.read)
         self.view["control"]["players"]["p1"]["name"]="unrelated"
         self.assertRaises(RuntimeError, a.list_actions,"p2", read=self.read)
@@ -56,16 +63,118 @@ class TestActions(unittest.TestCase):
         self.assertEqual(self.path.read_text("utf8"),"existing")
         self.assertEqual(list(self.path.parent.iterdir()),[self.path])
 
+    def test_ambiguous_choice_never_sent(self):
+        self.screen["buttons"].append(dict(self.screen["buttons"][0], op="craft.other"))
+        with self.assertRaises(RuntimeError):
+            a.submit("p2", "a", True, read=self.read)
+        self.assertFalse(self.path.exists())
+
+    def test_only_matching_receipt_from_selected_seat(self):
+        host = self.view["control"]["players"]["p1"]
+        self.screen["receipt"] = dict(request="previous", op="craft.start", phase="submitted",
+                                      reason="dispatched", result="上次请求", quantity=0, target=None)
+        def tick(_):
+            if self.path.exists():
+                self.assertIsNone(host["receipt"])
+                request = json.loads(self.path.read_text("utf8"))["request"]
+                self.path.unlink()
+                host["receipt"] = dict(self.screen["receipt"], request=request, result="来自另一席")
+            else:
+                self.screen["receipt"] = dict(host["receipt"], phase="rejected", reason="paused", result="完成")
+        with patch.object(a.time, "sleep", side_effect=tick) as wait:
+            reply = a.submit("p2", "a", True, read=self.read)
+        self.assertEqual(wait.call_count, 2)
+        self.assertEqual(reply, self.screen["receipt"])
+        self.assertEqual(reply["phase"], "rejected")
+
+    def test_plain_text_ack_does_not_confirm_the_button(self):
+        def tick(_):
+            request = json.loads(self.path.read_text("utf8"))["request"]
+            self.path.unlink()
+            self.screen["receipt"] = dict(request=request, result="ok")
+        with patch.object(a.time, "sleep", side_effect=tick) as wait, self.assertRaises(RuntimeError):
+            a.submit("p2", "a", True, read=self.read)
+        wait.assert_called_once()
+        self.assertFalse(self.path.exists())
+
     def test_reply_matches_request(self):
         def tick(seconds):
             data=json.loads(self.path.read_text("utf8"))
+            self.path.unlink()
             self.assertEqual(set(data), {"request","expires","id","confirmed"})
-            self.assertTrue(data["confirmed"])
-            self.screen["receipt"]=dict(request=data["request"],result="ok")
+            self.assertRegex(data["request"], "^[0-9a-f]{32}$")
+            self.assertIs(data["confirmed"],True)
+            self.screen["receipt"]=dict(request=data["request"],result="ok",op="craft.start",
+                                        phase="submitted",reason="dispatched",quantity=0,target=None)
         self.screen["receipt"] = dict(request="old",result="last")
         with patch.object(a.time, "sleep",side_effect=tick) as delay:
             self.assertEqual(a.submit("p2","a",True,read=self.read)["result"],"ok")
             delay.assert_called_once()
+
+    def test_structured_receipt_preserved_for_own_work(self):
+        for op,phase,reason,quantity in (("ship.walk","started","walking",0), ("ship.send","completed","shipped",2),
+                                         ("trip.bus","started","ticket_open",0), ("festival.enterdelve","started","entering",0)):
+            with self.subTest(op=op):
+                self.screen["buttons"][0].update(op=op)
+                def tick(_):
+                    sent=json.loads(self.path.read_text("utf8"))
+                    self.path.unlink()
+                    self.screen["receipt"]=dict(request=sent["request"],op=op,result="翻译任意变化",
+                                                phase=phase,reason=reason,quantity=quantity,target=None)
+                with patch.object(a.time,"sleep",side_effect=tick) as delay:
+                    reply=a.submit("p2","a",True,read=self.read)
+                self.assertEqual(reply,self.screen["receipt"])
+                delay.assert_called_once()
+
+    def test_stop_must_match_active_request_and_receipt(self):
+        owner="b"*32
+        self.screen.update(busy=True,activeRequest=owner)
+        button=self.screen["buttons"][0]
+        button.update(op="play.stop",target="c"*32,confirm=False)
+        with self.assertRaises(RuntimeError):
+            a.submit("p2","a",read=self.read)
+        self.assertFalse(self.path.exists())
+        button["target"]=owner
+        for op,target in (("ship.walk",owner),("play.stop","c"*32),("play.stop",owner)):
+            def tick(_):
+                sent=json.loads(self.path.read_text("utf8"))
+                self.path.unlink()
+                self.screen["receipt"]=dict(request=sent["request"],op=op,phase="cancelled",target=target,
+                                            reason="stopped",quantity=0,result="任意语言")
+            with patch.object(a.time,"sleep",side_effect=tick):
+                if op=="play.stop" and target==owner:
+                    self.assertEqual(a.submit("p2","a",read=self.read)["target"],owner)
+                else:
+                    with self.assertRaises(RuntimeError):
+                        a.submit("p2","a",read=self.read)
+
+    def test_team_buttons_carry_only_current_scope(self):
+        row = dict(name="Codex", day=0, screen=5, farmer="-22", manual=2, sample=1, nextSeq=1,
+                   updated=int(a.time.time()*1000), phase="ready", active=None, receipts=[], menu=None,
+                   sleep="awake", dialogue=False, map="Farm", tile=[7,8], capabilities=[], grants={})
+        self.screen.update(map="Farm",menu=None)
+        self.view["control"].update(day=0, native=dict(v=1, seq=1, seats=dict(p2=row)))
+        self.view.update(routine=dict(id="round-7", manual={"p2":2,"p3":0}))
+        team = {"p2":2,"p3":0}
+        for op in ("ship.walk","ship.send","trip.bus","trip.pick","trip.in","trip.out","trip.return",
+                   "festival.enterguard","festival.enterdelve","festival.enterexpedition"):
+            self.screen["buttons"][0]["op"] = op
+            def tick(_):
+                sent = json.loads(self.path.read_text("utf8"))
+                self.path.unlink()
+                self.assertEqual((sent["routine"], sent["team"]), ("round-7", team))
+                self.screen["receipt"] = dict(request=sent["request"], op=op, phase="started",
+                                              reason="fixture", result="正在执行", quantity=0, target=None)
+            with patch.object(a.time, "sleep", side_effect=tick):
+                a.submit("p2", "a", True, read=self.read, team=team)
+        for wrong in ({"p3":0}, {"p1":0,"p2":2}, {}, dict(team, p2=True), dict(team, p3=1)):
+            with self.assertRaises((RuntimeError,ValueError)):
+                a.submit("p2", "a", True, read=self.read, team=wrong)
+        for op in ("craft.start","festival.eggs","play.stop"):
+            self.screen["buttons"][0]["op"] = op
+            with self.assertRaises((RuntimeError,ValueError)):
+                a.submit("p2", "a", True, read=self.read, team=team)
+        self.assertFalse(self.path.exists())
 
     def test_day_changed_no_retry(self):
         def tick(seconds):
@@ -85,15 +194,17 @@ class FestivalPlanTest(unittest.TestCase):
                           control=dict(session="私密会话", players=self.players))
         self.read = Mock(return_value=self.frame)
         self.ask = self.enterContext(patch.object(farm_models, "ask", side_effect=AssertionError("unexpected model")))
-        for module, name in ((a, "_host"), (a, "submit"), (a, "festival"), (a.crew, "call")):
-            self.enterContext(patch.object(module, name, side_effect=AssertionError(name)))
+        self.enterContext(patch("http.client.HTTPConnection.request", side_effect=AssertionError("离线建议禁止 HTTP 回退")))
+        for name in ("_host", "submit", "festival"):
+            self.enterContext(patch.object(a, name, side_effect=AssertionError(name)))
         self.at("p1")
 
     def at(self, s, *ops, **metrics):
         buttons = [dict(id="私密按钮", op="festival."+op, label="现场文案"+op, confirm=True) for op in ops]
         panel = dict(phase="DesertFestival", status="私密对白", **metrics)
         self.players[s] = dict(name=a.crew.HOST if s=="p1" else a.crew.SEATS[s], map="私密地图", buttons=buttons,
-                               panels=dict(festival=panel), focused=False, busy=False)
+                               panels=dict(festival=panel), focused=False, busy=False, activeRequest=None,
+                               receipt=None, menu=None, minigame=None)
         return self.players[s]
 
     def plan(self, models=False, seat="p1"):
@@ -146,6 +257,7 @@ class FestivalPlanTest(unittest.TestCase):
         self.at("p2","expedition","guard","heal","retreat",level=5,health=39,maxHealth=100,threat=True)
         for s in ("p3","p4"):
             row=self.at(s,"cover","guard","delve",level=5,health=100,maxHealth=100)
+            row["buttons"][0]["coverSeat"]="p2"
             row["panels"]["festival"]["actions"]=[dict(op="festival.cover", label="现场文案cover",
                                                         args=dict(coverSeat="p2", key="私密操作"))]
         plans=self.plan(True)
@@ -170,7 +282,7 @@ class FestivalPlanTest(unittest.TestCase):
             panel=view["panels"]["festival"]
             panel["actions"]=[]
             for target in ("p1","p2"):
-                button=dict(op="festival.cover",label=f"掩护 {target}",confirm=True)
+                button=dict(op="festival.cover",label=f"掩护 {target}",coverSeat=target,confirm=True)
                 view["buttons"].append(dict(button,id="私密按钮"))
                 panel["actions"].append(dict(button,args={"coverSeat":target}))
         rows=self.plan()
@@ -202,9 +314,11 @@ class FestivalPlanTest(unittest.TestCase):
         helper=self.at("p2","cover","guard",level=3)
         self.at("p3","delve","guard",level=3)
         panel=helper["panels"]["festival"]
-        panel["actions"]=[dict(op="festival.cover",label="现场文案cover",args={"coverSeat":"p3"})]
+        panel["actions"]=[dict(op="festival.cover",label="另一种语言",args={"coverSeat":"p3"})]
+        helper["buttons"][0]["coverSeat"]="p3"
         self.assertEqual([p["op"] for p in self.plan()],["festival.cover","festival.delve"])
         panel["actions"][0]["args"]["coverSeat"]="p4"
+        helper["buttons"][0]["coverSeat"]="p4"
         self.assertEqual([p["op"] for p in self.plan()],["festival.guard","festival.delve"])
         self.players["p3"]["busy"]=True
         self.players["p3"]["panels"]["festival"]["run"]=dict(op="guard")
